@@ -13,6 +13,7 @@ from rclpy.time import Time
 from std_msgs.msg import Float64
 from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import PoseArray
+import numpy as np
 
 
 class EKFLocalization(Node):
@@ -56,8 +57,7 @@ class EKFLocalization(Node):
 
         self.measured_distance = {}
         self.measured_bearing = {}
-        self.robot_pose = {}
-        self.landmark_poses = {}
+        self.measurement_timestamps = {}
 
         self.declare_parameter('image_width', 640)
         self.declare_parameter('image_height', 480)
@@ -66,6 +66,9 @@ class EKFLocalization(Node):
         self.image_width = self.get_parameter('image_width').value
         self.image_height = self.get_parameter('image_height').value
         self.margin = self.get_parameter('margin').value
+
+        self.last_update_time_ns = None
+        self.initialized = False
 
         # topic = f'/vision_{self.landmark_color}/corners'                                                # topic of the corners of the landmark to listen to
 
@@ -198,9 +201,9 @@ class EKFLocalization(Node):
             )
             return
 
-        if (min_x <= self.margin or max_x >= self.image_width - self.margin or min_y <= self.margin or max_y >= self.image_height - self.margin):
-            self.get_logger().warning(f'{landmark_color} landmark too close to image boundary')
-            return
+        # if (min_x <= self.margin or max_x >= self.image_width - self.margin or min_y <= self.margin or max_y >= self.image_height - self.margin):
+        #     self.get_logger().warning(f'{landmark_color} landmark too close to image boundary')
+        #     return
 
         center_x = (min_x + max_x) / 2.0
 
@@ -221,12 +224,66 @@ class EKFLocalization(Node):
 
         distance, bearing = measurement
 
+        timestamp_ns = (
+            msg.header.stamp.sec * 1_000_000_000
+            + msg.header.stamp.nanosec
+        )
+
+        self.measured_distance[landmark_color] = distance
+        self.measured_bearing[landmark_color] = bearing
+        self.measurement_timestamps[landmark_color] = timestamp_ns
+
+        if not self.initialized:
+            self.last_update_time_ns = timestamp_ns
+            self.initialized = True
+
+            self.get_logger().info(
+                'Initialized EKF timestamp using first landmark measurement'
+            )
+            return
+
+        elapsed_ns = timestamp_ns - self.last_update_time_ns
+
+        # if elapsed_ns < 0:
+        #     self.get_logger().warning(
+        #         'Received an out-of-order landmark measurement'
+        #     )
+        #     return
+
+        dt = elapsed_ns * 1e-9
+
+        self.get_logger().info(
+            f'Time since last EKF update: {dt:.6f} seconds'
+        )
+
         self.get_logger().info(
             f'Observed {landmark_color} landmark: '
-            f'x={landmark_x:.2f}, y={landmark_y:.2f}, '
             f'distance={distance:.2f} m, '
-            f'bearing={bearing:.3f} rad'
+            f'bearing={bearing:.3f} rad, '
+            f'timestamp={timestamp_ns} ns'
         )
+
+    def get_measurement_covariance(self, distance):
+
+        if 1.0 <= distance < 4.0:
+            var_r = 0.045547
+            var_bearing = 0.00001468
+
+        elif 4.0 <= distance < 6.5:
+            var_r = 0.197681
+            var_bearing = 0.00003505
+
+        elif 6.5 <= distance <= 10.0:
+            var_r = 0.693061
+            var_bearing = 0.00002313
+
+        else:
+            self.get_logger().warning(
+                f'Distance {distance:.2f} m outside calibrated range'
+            )
+            return None
+
+        return np.diag([var_r, var_bearing])
 
     @staticmethod
     def estimate_distance_bearing(height_pixels, center_x, fx, fy, cx, landmark_height):
