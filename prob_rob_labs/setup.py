@@ -34,6 +34,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
+            'ekf_localization_error = ekf_localization_error.ekf_localization_error:main',
             'landmark_measurement_error = landmark_measurement_error.landmark_measurement_error:main',
             'landmark_estimation = landmark_estimation.landmark_estimation:main',
             'ekf_localization = ekf_localization.ekf_localization:main',
