@@ -15,6 +15,7 @@ from std_msgs.msg import Float64
 from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import PoseArray
 import numpy as np
+from geometry_msgs.msg import PoseWithCovarianceStamped
 
 
 class EKFLocalization(Node):
@@ -127,6 +128,17 @@ class EKFLocalization(Node):
             '/odom',
             self.odom_callback,
             10
+        )
+
+        self.ekf_pose_pub = self.create_publisher(
+            PoseWithCovarianceStamped,
+            '/ekf_pose',
+            10
+        )
+
+        self.ekf_pose_timer = self.create_timer(
+            0.1,  
+            self.publish_ekf_pose
         )
 
 
@@ -301,8 +313,6 @@ class EKFLocalization(Node):
             distance,
             bearing
         )
-
-        self.last_update_time_ns = timestamp_ns
 
         self.get_logger().info(
             f'Observed {landmark_color} landmark: '
@@ -603,6 +613,42 @@ class EKFLocalization(Node):
         self.get_logger().info(
             f'Updated covariance P:\n{self.P}'
         )
+
+    def publish_ekf_pose(self):
+        """Publish the estimated robot pose and covariance."""
+
+        x, y, theta = self.state
+
+        msg = PoseWithCovarianceStamped()
+
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
+
+        # Position
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
+        msg.pose.pose.position.z = 0.0
+
+        msg.pose.pose.orientation.x = 0.0
+        msg.pose.pose.orientation.y = 0.0
+        msg.pose.pose.orientation.z = math.sin(theta / 2.0)
+        msg.pose.pose.orientation.w = math.cos(theta / 2.0)
+
+        covariance = np.zeros((6, 6))
+
+        covariance[2, 2] = 1e6
+        covariance[3, 3] = 1e6
+        covariance[4, 4] = 1e6
+
+        indices = [0, 1, 5]
+
+        for i in range(3):
+            for j in range(3):
+                covariance[indices[i], indices[j]] = self.P[i, j]
+
+        msg.pose.covariance = covariance.flatten().tolist()
+
+        self.ekf_pose_pub.publish(msg)
 
 def main(args=None):
     rclpy.init(args=args)

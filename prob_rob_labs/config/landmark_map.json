@@ -1,5 +1,5 @@
 {
-  "frame_id": "world",
+  "frame_id": "map",
   "landmarks": {
     "red": {
       "position": {"x": 8.5, "y": -5.0, "z": 0.25},
