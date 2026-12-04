@@ -39,6 +39,10 @@ class EKFLocalization(Node):
             10,
         )
 
+        self.camera_x = 0.073
+        self.camera_y = -0.011
+        self.camera_yaw = 0.0
+
         self.fx = None
         self.fy = None
         self.cx = None
@@ -311,7 +315,8 @@ class EKFLocalization(Node):
             landmark_x,
             landmark_y,
             distance,
-            bearing
+            bearing,
+            landmark_color,
         )
 
         self.get_logger().info(
@@ -482,12 +487,12 @@ class EKFLocalization(Node):
 
 
     def measurement_model(self, landmark_x, landmark_y):
-        """Predict landmark distance and bearing from robot pose."""
+        """Predict landmark distance and bearing from the camera pose."""
 
-        x, y, theta = self.state
+        camera_x, camera_y, camera_theta = self.state
 
-        dx = landmark_x - x
-        dy = landmark_y - y
+        dx = landmark_x - camera_x
+        dy = landmark_y - camera_y
 
         q = dx**2 + dy**2
 
@@ -499,7 +504,7 @@ class EKFLocalization(Node):
 
         predicted_distance = math.sqrt(dx**2 + dy**2)
 
-        predicted_bearing = math.atan2(dy, dx) - theta
+        predicted_bearing = math.atan2(dy, dx) - camera_theta
 
         predicted_bearing = math.atan2(math.sin(predicted_bearing), math.cos(predicted_bearing))
 
@@ -509,10 +514,10 @@ class EKFLocalization(Node):
         ])
 
     def measurement_jacobian(self, landmark_x, landmark_y):
-        x, y, theta = self.state
+        camera_x, camera_y, camera_theta = self.state
 
-        dx = landmark_x - x
-        dy = landmark_y - y
+        dx = landmark_x - camera_x
+        dy = landmark_y - camera_y
 
         q = dx**2 + dy**2
 
@@ -524,72 +529,143 @@ class EKFLocalization(Node):
 
         d_hat = math.sqrt(q)
 
-        H = np.array([
+        return np.array([
             [-dx / d_hat, -dy / d_hat, 0.0],
             [dy / q, -dx / q, -1.0]
         ])
 
-        return H
+    def body_to_camera(self, body_pose):
+        x, y, theta = body_pose
+        tx, ty = self.camera_x, self.camera_y
 
-    def correct(self, landmark_x, landmark_y, measured_distance, measured_bearing):
-        """Correct the robot pose estimate using a landmark measurement."""
+        return np.array([
+            x + math.cos(theta) * tx - math.sin(theta) * ty,
+            y + math.sin(theta) * tx + math.cos(theta) * ty,
+            theta + self.camera_yaw,
+        ])
 
-        # Get predicted measurement
+    def body_to_camera_jacobian(self, body_pose):
+        _, _, theta = body_pose
+        tx, ty = self.camera_x, self.camera_y
+
+        return np.array([
+            [1.0, 0.0, -tx * math.sin(theta) - ty * math.cos(theta)],
+            [0.0, 1.0,  tx * math.cos(theta) - ty * math.sin(theta)],
+            [0.0, 0.0, 1.0],
+        ])
+
+    def camera_to_body(self, camera_pose):
+        x, y, camera_theta = camera_pose
+        theta = camera_theta - self.camera_yaw
+        tx, ty = self.camera_x, self.camera_y
+
+        return np.array([
+            x - math.cos(theta) * tx + math.sin(theta) * ty,
+            y - math.sin(theta) * tx - math.cos(theta) * ty,
+            math.atan2(math.sin(theta), math.cos(theta)),
+        ])
+
+    def camera_to_body_jacobian(self, camera_pose):
+        _, _, camera_theta = camera_pose
+        theta = camera_theta - self.camera_yaw
+        tx, ty = self.camera_x, self.camera_y
+
+        return np.array([
+            [1.0, 0.0, tx * math.sin(theta) + ty * math.cos(theta)],
+            [0.0, 1.0, -tx * math.cos(theta) + ty * math.sin(theta)],
+            [0.0, 0.0, 1.0],
+        ])
+
+    def correct(
+        self,
+        landmark_x,
+        landmark_y,
+        measured_distance,
+        measured_bearing,
+        landmark_color,
+    ):
+        """Correct in the camera frame, then restore the base_link estimate."""
+        body_pose = self.state.copy()
+        body_covariance = self.P.copy()
+
+        J_body_to_camera = self.body_to_camera_jacobian(body_pose)
+        self.state = self.body_to_camera(body_pose)
+        self.P = J_body_to_camera @ body_covariance @ J_body_to_camera.T
+
+        updated = False
+        try:
+            updated = self.correct_camera_frame(
+                landmark_x,
+                landmark_y,
+                measured_distance,
+                measured_bearing,
+                landmark_color,
+            )
+        finally:
+            camera_pose = self.state.copy()
+            camera_covariance = self.P.copy()
+            self.state = self.camera_to_body(camera_pose)
+            J_camera_to_body = self.camera_to_body_jacobian(camera_pose)
+            self.P = J_camera_to_body @ camera_covariance @ J_camera_to_body.T
+            self.P = (self.P + self.P.T) / 2.0
+
+        if updated:
+            self.get_logger().info(
+                f'Corrected base_link state [{landmark_color}]: '
+                f'x={self.state[0]:.3f} m, '
+                f'y={self.state[1]:.3f} m, '
+                f'theta={self.state[2]:.4f} rad'
+            )
+
+    def correct_camera_frame(
+        self,
+        landmark_x,
+        landmark_y,
+        measured_distance,
+        measured_bearing,
+        landmark_color,
+    ):
+        """Apply the EKF innovation update while state and covariance are camera-frame."""
         z_hat = self.measurement_model(landmark_x, landmark_y)
-
         if z_hat is None:
-            return
+            return False
 
         self.get_logger().info(
-            f'Predicted measurement: distance={z_hat[0]:.3f} m, '
+            f'Predicted measurement [{landmark_color}]: distance={z_hat[0]:.3f} m, '
             f'bearing={z_hat[1]:.4f} rad'
         )
 
-        if z_hat is None:
-            return
-
-        # Get measurement Jacobian
         H = self.measurement_jacobian(landmark_x, landmark_y)
-
         if H is None:
-            return
+            return False
 
-        # Actual measurement
         z = np.array([
             measured_distance,
             measured_bearing
         ])
 
-        # Calculate innovation (measurement residual)
         innovation = z - z_hat
-
-        # Normalize bearing residual to [-pi, pi]
         innovation[1] = math.atan2(
             math.sin(innovation[1]),
             math.cos(innovation[1])
         )
 
         self.get_logger().info(
-            f'Measured: distance={z[0]:.3f} m, bearing={z[1]:.4f} rad | '
+            f'Measured [{landmark_color}]: distance={z[0]:.3f} m, '
+            f'bearing={z[1]:.4f} rad | '
             f'Innovation: distance={innovation[0]:.3f} m, '
             f'bearing={innovation[1]:.4f} rad'
         )
 
         # Get measurement covariance based on measured distance
         R = self.get_measurement_covariance(measured_distance)
-
         if R is None:
-            return
+            return False
 
-        # Innovation covariance
         S = H @ self.P @ H.T + R
-
-        # Kalman gain
         K = self.P @ H.T @ np.linalg.inv(S)
 
         self.state = self.state + K @ innovation
-
-        # Normalize heading
         self.state[2] = math.atan2(
             math.sin(self.state[2]),
             math.cos(self.state[2])
@@ -604,15 +680,17 @@ class EKFLocalization(Node):
         self.P = (self.P + self.P.T) / 2.0
 
         self.get_logger().info(
-            f'Corrected EKF state: '
+            f'Corrected camera_rgb_frame state [{landmark_color}]: '
             f'x={self.state[0]:.3f} m, '
             f'y={self.state[1]:.3f} m, '
             f'theta={self.state[2]:.4f} rad'
         )
 
         self.get_logger().info(
-            f'Updated covariance P:\n{self.P}'
+            f'Updated camera-frame covariance P:\n{self.P}'
         )
+
+        return True
 
     def publish_ekf_pose(self):
         """Publish the estimated robot pose and covariance."""
