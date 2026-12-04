@@ -7,6 +7,7 @@ from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from prob_rob_msgs.msg import Point2DArrayStamped
 from sensor_msgs.msg import CameraInfo
+from nav_msgs.msg import Odometry
 
 from rclpy.time import Time
 
@@ -70,6 +71,9 @@ class EKFLocalization(Node):
         self.last_update_time_ns = None
         self.initialized = False
 
+        self.q_pos = 0.01
+        self.q_yaw = (5.0 * math.pi / 180.0) ** 2
+
         # topic = f'/vision_{self.landmark_color}/corners'                                                # topic of the corners of the landmark to listen to
 
         # self.red_vision_corners = self.create_subscription(
@@ -106,6 +110,24 @@ class EKFLocalization(Node):
         #     self.vision_corners_callback,
         #     10
         # )
+
+        self.state = np.zeros(3)
+
+        self.P = np.diag([
+            1.0,                                                                                          # x variance (m^2)
+            1.0,                                                                                          # y variance (m^2)
+            0.1                                                                                           # theta variance (rad^2)
+        ])
+
+        self.linear_velocity = 0.0
+        self.angular_velocity = 0.0
+
+        self.odom_subscription = self.create_subscription(
+            Odometry,
+            '/odom',
+            self.odom_callback,
+            10
+        )
 
 
     @staticmethod
@@ -175,14 +197,6 @@ class EKFLocalization(Node):
                 f'No cornerpoints detected for {landmark_color}'
             )
             return
-        
-        self.get_logger().info(
-            f'Received cornerpoints for {landmark_color}: '
-            f'{len(msg.points)} points'
-        )
-        
-        if not msg.points:
-            return
 
         if self.fx is None or self.fy is None:
             self.get_logger().error('Camera intrinsic parameters not received')
@@ -229,6 +243,10 @@ class EKFLocalization(Node):
             + msg.header.stamp.nanosec
         )
 
+        self.get_logger().info(
+            f'VISION TIMESTAMP [{landmark_color}]: {timestamp_ns}'
+        )
+
         self.measured_distance[landmark_color] = distance
         self.measured_bearing[landmark_color] = bearing
         self.measurement_timestamps[landmark_color] = timestamp_ns
@@ -246,21 +264,90 @@ class EKFLocalization(Node):
 
         # if elapsed_ns < 0:
         #     self.get_logger().warning(
-        #         'Received an out-of-order landmark measurement'
+        #         f'Late landmark measurement: '
+        #         f'measurement={timestamp_ns}, '
+        #         f'last_state_update={self.last_update_time_ns}, '
+        #         f'difference={elapsed_ns * 1e-9:.6f} seconds'
         #     )
         #     return
 
         dt = elapsed_ns * 1e-9
 
-        self.get_logger().info(
-            f'Time since last EKF update: {dt:.6f} seconds'
+        # if dt > 0:
+        #     self.predict(dt)
+
+        # self.get_logger().info(
+        #     f'Time since last EKF update: {dt:.6f} seconds'
+        # )
+
+        if dt > 0.0:
+            self.predict(dt)
+            self.last_update_time_ns = timestamp_ns
+
+        elif dt < 0.0:
+            if dt > -0.05:
+                self.get_logger().warning(
+                    f'Accepting slightly late camera measurement: dt={dt:.6f} s'
+                )
+            else:
+                self.get_logger().warning(
+                    f'Discarding camera measurement: dt={dt:.6f} s'
+                )
+                return
+
+        self.correct(
+            landmark_x,
+            landmark_y,
+            distance,
+            bearing
         )
+
+        self.last_update_time_ns = timestamp_ns
 
         self.get_logger().info(
             f'Observed {landmark_color} landmark: '
             f'distance={distance:.2f} m, '
             f'bearing={bearing:.3f} rad, '
             f'timestamp={timestamp_ns} ns'
+        )
+
+    def odom_callback(self, msg):
+        self.linear_velocity = msg.twist.twist.linear.x
+        self.angular_velocity = msg.twist.twist.angular.z
+
+        timestamp_ns = (msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec)
+
+        if not self.initialized:
+            return
+
+        previous_timestamp_ns = self.last_update_time_ns
+
+        # Calculate elapsed time
+        elapsed_ns = timestamp_ns - self.last_update_time_ns
+
+        # Ignore out-of-order messages
+        if elapsed_ns < 0:
+            self.get_logger().warning(
+                'Received an out-of-order odometry message'
+            )
+            return
+
+        # No time has passed
+        if elapsed_ns == 0:
+            return
+
+        dt = elapsed_ns * 1e-9
+
+        self.predict(dt)
+
+        self.last_update_time_ns = timestamp_ns
+
+        self.get_logger().info(
+            f'Odom: v={self.linear_velocity:.3f} m/s, '
+            f'omega={self.angular_velocity:.3f} rad/s, '
+            f'dt={dt:.6f} s, '
+            f'Odom timestamp={timestamp_ns}, '
+            f'previous state timestamp={previous_timestamp_ns}, '
         )
 
     def get_measurement_covariance(self, distance):
@@ -312,6 +399,209 @@ class EKFLocalization(Node):
             f'Camera calibration received: '
             f'fx={self.fx:.2f}, fy={self.fy:.2f}, '
             f'cx={self.cx:.2f}, cy={self.cy:.2f}'
+        )
+
+    def predict(self, dt):
+        """Predict robot pose using the latest odometry velocities."""
+
+        if dt <= 0.0:                                                                                     # No prediction needed if no time has elapsed
+            return
+
+        x, y, theta = self.state
+
+        v = self.linear_velocity
+        omega = self.angular_velocity
+
+        # Avoid division by zero when angular velocity is very small
+        if abs(omega) < 1e-6:
+
+            # Straight-line motion
+            self.state[0] = x + v * dt * math.cos(theta)
+            self.state[1] = y + v * dt * math.sin(theta)
+            self.state[2] = theta
+
+            # Jacobian of the motion model
+            F = np.array([
+                [1.0, 0.0, -v * dt * math.sin(theta)],
+                [0.0, 1.0,  v * dt * math.cos(theta)],
+                [0.0, 0.0,  1.0]
+            ])
+
+        else:
+
+            # Circular-arc motion
+            new_theta = theta + omega * dt
+
+            self.state[0] = (x + (v / omega) * (math.sin(new_theta) - math.sin(theta)))
+
+            self.state[1] = (y + (v / omega) * (math.cos(theta) - math.cos(new_theta)))
+
+            self.state[2] = new_theta
+
+            # Jacobian of the motion model
+            F = np.array([
+                [
+                    1.0, 0.0,
+                    (v / omega) *
+                    (math.cos(new_theta) - math.cos(theta))
+                ],
+                [
+                    0.0, 1.0,
+                    (v / omega) *
+                    (math.sin(new_theta) - math.sin(theta))
+                ],
+                [0.0, 0.0, 1.0]
+            ])
+
+
+        Q = np.diag([
+            self.q_pos * dt,
+            self.q_pos * dt,
+            self.q_yaw * dt
+        ])
+
+        self.P = F @ self.P @ F.T + Q
+
+        # Normalize heading to [-pi, pi]
+        self.state[2] = math.atan2(
+            math.sin(self.state[2]),
+            math.cos(self.state[2])
+        )
+
+        return F
+
+
+    def measurement_model(self, landmark_x, landmark_y):
+        """Predict landmark distance and bearing from robot pose."""
+
+        x, y, theta = self.state
+
+        dx = landmark_x - x
+        dy = landmark_y - y
+
+        q = dx**2 + dy**2
+
+        if q < 1e-4:
+            self.get_logger().warning(
+                'Landmark too close to robot; skipping measurement'
+            )
+            return None
+
+        predicted_distance = math.sqrt(dx**2 + dy**2)
+
+        predicted_bearing = math.atan2(dy, dx) - theta
+
+        predicted_bearing = math.atan2(math.sin(predicted_bearing), math.cos(predicted_bearing))
+
+        return np.array([
+            predicted_distance,
+            predicted_bearing
+        ])
+
+    def measurement_jacobian(self, landmark_x, landmark_y):
+        x, y, theta = self.state
+
+        dx = landmark_x - x
+        dy = landmark_y - y
+
+        q = dx**2 + dy**2
+
+        if q < 1e-4:
+            self.get_logger().warning(
+                'Landmark too close to robot; skipping measurement'
+            )
+            return None
+
+        d_hat = math.sqrt(q)
+
+        H = np.array([
+            [-dx / d_hat, -dy / d_hat, 0.0],
+            [dy / q, -dx / q, -1.0]
+        ])
+
+        return H
+
+    def correct(self, landmark_x, landmark_y, measured_distance, measured_bearing):
+        """Correct the robot pose estimate using a landmark measurement."""
+
+        # Get predicted measurement
+        z_hat = self.measurement_model(landmark_x, landmark_y)
+
+        if z_hat is None:
+            return
+
+        self.get_logger().info(
+            f'Predicted measurement: distance={z_hat[0]:.3f} m, '
+            f'bearing={z_hat[1]:.4f} rad'
+        )
+
+        if z_hat is None:
+            return
+
+        # Get measurement Jacobian
+        H = self.measurement_jacobian(landmark_x, landmark_y)
+
+        if H is None:
+            return
+
+        # Actual measurement
+        z = np.array([
+            measured_distance,
+            measured_bearing
+        ])
+
+        # Calculate innovation (measurement residual)
+        innovation = z - z_hat
+
+        # Normalize bearing residual to [-pi, pi]
+        innovation[1] = math.atan2(
+            math.sin(innovation[1]),
+            math.cos(innovation[1])
+        )
+
+        self.get_logger().info(
+            f'Measured: distance={z[0]:.3f} m, bearing={z[1]:.4f} rad | '
+            f'Innovation: distance={innovation[0]:.3f} m, '
+            f'bearing={innovation[1]:.4f} rad'
+        )
+
+        # Get measurement covariance based on measured distance
+        R = self.get_measurement_covariance(measured_distance)
+
+        if R is None:
+            return
+
+        # Innovation covariance
+        S = H @ self.P @ H.T + R
+
+        # Kalman gain
+        K = self.P @ H.T @ np.linalg.inv(S)
+
+        self.state = self.state + K @ innovation
+
+        # Normalize heading
+        self.state[2] = math.atan2(
+            math.sin(self.state[2]),
+            math.cos(self.state[2])
+        )
+
+        I = np.eye(3)
+        A = I - K @ H
+
+        self.P = A @ self.P @ A.T + K @ R @ K.T
+
+        # Maintain covariance symmetry
+        self.P = (self.P + self.P.T) / 2.0
+
+        self.get_logger().info(
+            f'Corrected EKF state: '
+            f'x={self.state[0]:.3f} m, '
+            f'y={self.state[1]:.3f} m, '
+            f'theta={self.state[2]:.4f} rad'
+        )
+
+        self.get_logger().info(
+            f'Updated covariance P:\n{self.P}'
         )
 
 def main(args=None):
