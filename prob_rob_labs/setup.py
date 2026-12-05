@@ -34,6 +34,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
+            'map_odom_broadcaster = map_odom_broadcaster.map_odom_broadcaster:main',
             'ekf_localization_error = ekf_localization_error.ekf_localization_error:main',
             'landmark_measurement_error = landmark_measurement_error.landmark_measurement_error:main',
             'landmark_estimation = landmark_estimation.landmark_estimation:main',
