@@ -118,6 +118,8 @@ class EKFLocalization(Node):
 
         self.state = np.zeros(3)
 
+        # self.state = np.array([-1.64, 0.0, 0.0])
+
         self.P = np.diag([
             1.0,                                                                                          # x variance (m^2)
             1.0,                                                                                          # y variance (m^2)
@@ -375,7 +377,7 @@ class EKFLocalization(Node):
             var_r = 0.197681
             var_bearing = 0.00003505
 
-        elif 6.5 <= distance <= 10.0:
+        elif 6.5 <= distance <= 15.0:
             var_r = 0.693061
             var_bearing = 0.00002313
 
@@ -481,6 +483,14 @@ class EKFLocalization(Node):
         self.state[2] = math.atan2(
             math.sin(self.state[2]),
             math.cos(self.state[2])
+        )
+
+        self.get_logger().info(
+            f'PREDICTION: '
+            f'x={self.state[0]:.4f}, '
+            f'y={self.state[1]:.4f}, '
+            f'theta={self.state[2]:.4f}, '
+            f'P_diag={np.diag(self.P)}'
         )
 
         return F
