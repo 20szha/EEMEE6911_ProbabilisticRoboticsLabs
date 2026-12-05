@@ -142,6 +142,12 @@ class EKFLocalization(Node):
             10
         )
 
+        self.ekf_corrected_pose_pub = self.create_publisher(
+            PoseWithCovarianceStamped,
+            '/ekf_corrected_pose',
+            10
+        )
+
         self.ekf_pose_timer = self.create_timer(
             0.1,  
             self.publish_ekf_pose
@@ -627,6 +633,8 @@ class EKFLocalization(Node):
                 f'theta={self.state[2]:.4f} rad'
             )
 
+            self.publish_ekf_pose(corrected=True)
+
     def correct_camera_frame(
         self,
         landmark_x,
@@ -702,14 +710,19 @@ class EKFLocalization(Node):
 
         return True
 
-    def publish_ekf_pose(self):
+    def publish_ekf_pose(self, corrected=False):
         """Publish the estimated robot pose and covariance."""
+
+        if self.last_update_time_ns is None:
+            return
 
         x, y, theta = self.state
 
         msg = PoseWithCovarianceStamped()
 
-        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.stamp = Time(
+            nanoseconds=int(self.last_update_time_ns)
+        ).to_msg()
         msg.header.frame_id = 'map'
 
         # Position
@@ -736,7 +749,11 @@ class EKFLocalization(Node):
 
         msg.pose.covariance = covariance.flatten().tolist()
 
-        self.ekf_pose_pub.publish(msg)
+        if corrected:
+            self.ekf_corrected_pose_pub.publish(msg)
+            self.get_logger().info('Published corrected EKF pose')
+        else:
+            self.ekf_pose_pub.publish(msg)
 
 def main(args=None):
     rclpy.init(args=args)
