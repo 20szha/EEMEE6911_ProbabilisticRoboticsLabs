@@ -34,6 +34,7 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
+            'particle_filtering = particle_filtering.particle_filtering:main',
             'map_odom_broadcaster = map_odom_broadcaster.map_odom_broadcaster:main',
             'ekf_localization_error = ekf_localization_error.ekf_localization_error:main',
             'landmark_measurement_error = landmark_measurement_error.landmark_measurement_error:main',
