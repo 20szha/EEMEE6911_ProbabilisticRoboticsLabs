@@ -143,7 +143,10 @@ class ParticleFiltering(Node):
                 10,
             )
         
-
+        self.fx = None
+        self.fy = None
+        self.cx = None
+        self.cy = None
 
     @staticmethod
     def load_map(map_file):
@@ -193,6 +196,49 @@ class ParticleFiltering(Node):
                     )
 
         return landmarks
+
+    def get_landmark(self, color):
+        try:
+            return self.landmarks[color]
+        except KeyError as error:
+            raise KeyError(f'No landmark of color "{color}" is in the map') from error
+
+    def vision_corners_callback(self, msg, landmark_color):
+        num_points = len(msg.points)
+
+        self.get_logger().info(
+            f'Received cornerpoints for {landmark_color}: {num_points} points'
+        )
+
+        if num_points == 0:
+            self.get_logger().debug(
+                f'No cornerpoints detected for {landmark_color}'
+            )
+            return
+
+        if self.fx is None or self.fy is None:
+            self.get_logger().error('Camera intrinsic parameters not received')
+            return
+
+        return
+
+    def camera_info_callback(self, msg):
+        self.fx = msg.p[0]
+        self.cx = msg.p[2]
+        self.fy = msg.p[5]
+        self.cy = msg.p[6]
+
+        if self.fx <= 0 or self.fy <= 0:
+            self.get_logger().warning('Invalid camera intrinsic parameters')
+            self.fx = None
+            self.fy = None
+            return
+
+        self.get_logger().info(
+            f'Camera calibration received: '
+            f'fx={self.fx:.2f}, fy={self.fy:.2f}, '
+            f'cx={self.cx:.2f}, cy={self.cy:.2f}'
+        )
 
     def initialize_particles(self):
         accepted_positions = []
