@@ -12,10 +12,12 @@ from nav_msgs.msg import Odometry
 from rclpy.time import Time
 
 from std_msgs.msg import Float64
+from geometry_msgs.msg import Pose
 from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import PoseArray
 import numpy as np
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from visualization_msgs.msg import Marker, MarkerArray
 
 heartbeat_period = 0.1
 
@@ -38,7 +40,7 @@ class ParticleFiltering(Node):
         self.declare_parameter('x_max', 10.0)
         self.declare_parameter('y_min', -6.5)
         self.declare_parameter('y_max', 6.5)
-        self.declare_parameter('robot_radius', 0.15)
+        self.declare_parameter('robot_radius', 0.25)
         self.declare_parameter('safety_margin', 0.05)
         self.declare_parameter('random_seed', 2026)
 
@@ -76,6 +78,50 @@ class ParticleFiltering(Node):
             f'x=[{self.x_min}, {self.x_max}], y=[{self.y_min}, {self.y_max}]'
         )
 
+        # Visualization parameters
+        self.declare_parameter('initialization_only', False)
+        self.declare_parameter('publish_rate', 2.0)
+
+        self.initialization_only = self.get_parameter('initialization_only').value
+
+        publish_rate = float(self.get_parameter('publish_rate').value)
+
+        if publish_rate <= 0:
+            raise ValueError('publish_rate must be positive')
+        
+        # Landmark visualization publisher
+        self.landmarks_pub = self.create_publisher(
+            MarkerArray,
+            '/particle_filter/landmarks',
+            10
+        )
+
+        self.landmarks_timer = self.create_timer(
+            1.0,
+            self.publish_landmarks
+        )
+
+        # Particle cloud publisher
+        self.particles_pub = self.create_publisher(
+            PoseArray,
+            '/particle_filter/particles',
+            10
+        )
+
+        # Periodically publish the particle cloud
+        self.particles_timer = self.create_timer(
+            1.0 / publish_rate,
+            self.publish_particles
+        )
+
+        # Allow visualization before the PF is complete
+        if self.initialization_only:
+            self.get_logger().info(
+                'Initialization-only mode: '
+                'publishing particles without filter updates.'
+            )
+            return
+
         self.camera_info = None
         self.camera_info_sub = self.create_subscription(
             CameraInfo,
@@ -96,6 +142,8 @@ class ParticleFiltering(Node):
                     self.vision_corners_callback(msg, landmark_color),                                  #                                                       self.vision_corners_callback(msg, landmark_color)
                 10,
             )
+        
+
 
     @staticmethod
     def load_map(map_file):
@@ -193,9 +241,112 @@ class ParticleFiltering(Node):
             1.0 / self.particle_count,
         )
 
+    def publish_particles(self):
+        """Publish the current particle cloud for RViz."""
+
+        msg = PoseArray()
+
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
+
+        for x, y, yaw in self.particles:
+
+            pose = Pose()
+
+            # Particle position
+            pose.position.x = float(x)
+            pose.position.y = float(y)
+            pose.position.z = 0.0
+
+            # Convert yaw to quaternion
+            pose.orientation.x = 0.0
+            pose.orientation.y = 0.0
+            pose.orientation.z = math.sin(yaw / 2.0)
+            pose.orientation.w = math.cos(yaw / 2.0)
+
+            msg.poses.append(pose)
+
+        self.particles_pub.publish(msg)
+
     def spin(self):
         rclpy.spin(self)
 
+    def publish_landmarks(self):
+
+        msg = MarkerArray()
+
+        colors = {
+            'red':     (1.0, 0.0, 0.0),
+            'green':   (0.0, 1.0, 0.0),
+            'yellow':  (1.0, 1.0, 0.0),
+            'magenta': (1.0, 0.0, 1.0),
+            'cyan':    (0.0, 1.0, 1.0),
+        }
+
+        stamp = self.get_clock().now().to_msg()
+
+        for i, (color, landmark) in enumerate(
+            self.landmarks.items()
+        ):
+
+            position = landmark['position']
+            dimensions = landmark['dimensions']
+
+            marker = Marker()
+
+            marker.header.frame_id = 'map'
+            marker.header.stamp = stamp
+
+            marker.ns = 'landmarks'
+            marker.id = i
+
+            marker.type = Marker.CYLINDER
+            marker.action = Marker.ADD
+
+            # Landmark position
+            marker.pose.position.x = float(position['x'])
+            marker.pose.position.y = float(position['y'])
+            marker.pose.position.z = float(position['z'])
+
+            marker.pose.orientation.w = 1.0
+
+            # Landmark dimensions
+            marker.scale.x = 2.0 * dimensions['radius']
+            marker.scale.y = 2.0 * dimensions['radius']
+            marker.scale.z = dimensions['height']
+
+            # Landmark color
+            r, g, b = colors.get(color, (1.0, 1.0, 1.0))
+
+            marker.color.r = r
+            marker.color.g = g
+            marker.color.b = b
+            marker.color.a = 1.0
+
+            msg.markers.append(marker)
+
+            # Landmark text label
+            label = Marker()
+
+            label.header.frame_id = 'map'
+            label.header.stamp = stamp
+
+            label.ns = 'landmark_labels'
+            label.id = i
+
+            label.type = Marker.TEXT_VIEW_FACING
+            label.action = Marker.ADD
+
+            label.pose.position.x = float(position['x'])
+            label.pose.position.y = float(position['y'])
+            label.pose.position.z = (
+                position['z'] + dimensions['height'] / 2.0 + 0.3
+            )
+
+            label.pose.orientation.w = 1.0
+
+            label.scale.z = 0.3
+        self.landmarks_pub.publish(msg)
 
 def main():
     rclpy.init()
