@@ -18,6 +18,7 @@ from geometry_msgs.msg import PoseArray
 import numpy as np
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from visualization_msgs.msg import Marker, MarkerArray
+from .measurement import measure_landmark, predict_measurement, measurement_residual
 
 heartbeat_period = 0.1
 
@@ -36,10 +37,10 @@ class ParticleFiltering(Node):
         )
 
         self.declare_parameter('particle_count', 5000)
-        self.declare_parameter('x_min', -13.0)
-        self.declare_parameter('x_max', 10.0)
-        self.declare_parameter('y_min', -6.5)
-        self.declare_parameter('y_max', 6.5)
+        self.declare_parameter('x_min', -15.0)
+        self.declare_parameter('x_max', 15.0)
+        self.declare_parameter('y_min', -15.0)
+        self.declare_parameter('y_max', 15.0)
         self.declare_parameter('robot_radius', 0.25)
         self.declare_parameter('safety_margin', 0.05)
         self.declare_parameter('random_seed', 2026)
@@ -101,14 +102,12 @@ class ParticleFiltering(Node):
             self.publish_landmarks
         )
 
-        # Particle cloud publisher
         self.particles_pub = self.create_publisher(
             PoseArray,
             '/particle_filter/particles',
             10
         )
 
-        # Periodically publish the particle cloud
         self.particles_timer = self.create_timer(
             1.0 / publish_rate,
             self.publish_particles
@@ -143,10 +142,40 @@ class ParticleFiltering(Node):
                 10,
             )
         
+        self.camera_x = 0.073
+        self.camera_y = -0.011
+        self.camera_yaw = 0.0
+        
         self.fx = None
         self.fy = None
         self.cx = None
         self.cy = None
+
+        self.previous_odom_pose = None
+        self.declare_parameter('alpha1', 0.05)
+        self.declare_parameter('alpha2', 0.05)
+        self.declare_parameter('alpha3', 0.05)
+        self.declare_parameter('alpha4', 0.05)
+
+        self.alpha1 = float(self.get_parameter('alpha1').value)
+        self.alpha2 = float(self.get_parameter('alpha2').value)
+        self.alpha3 = float(self.get_parameter('alpha3').value)
+        self.alpha4 = float(self.get_parameter('alpha4').value)
+
+        self.odom_sub = self.create_subscription(
+            Odometry,
+            '/odom',
+            self.odom_callback,
+            10
+        )
+
+        if not all(math.isfinite(value) and value >= 0.0 for value in (
+            self.alpha1,
+            self.alpha2,
+            self.alpha3,
+            self.alpha4
+        )):
+            raise ValueError('Motion model alpha parameters must be finite and non-negative')
 
     @staticmethod
     def load_map(map_file):
@@ -206,27 +235,42 @@ class ParticleFiltering(Node):
     def vision_corners_callback(self, msg, landmark_color):
         num_points = len(msg.points)
 
-        self.get_logger().info(
-            f'Received cornerpoints for {landmark_color}: {num_points} points'
-        )
-
         if num_points == 0:
             self.get_logger().debug(
                 f'No cornerpoints detected for {landmark_color}'
             )
             return
 
-        if self.fx is None or self.fy is None:
-            self.get_logger().error('Camera intrinsic parameters not received')
+        if any(value is None for value in (self.fx, self.fy, self.cx, self.cy)):
+            self.get_logger().warning(
+                'Waiting for complete camera calibration'
+            )
             return
 
-        return
+        landmark = self.get_landmark(landmark_color)
+
+        observation = measure_landmark(
+            msg,
+            self.camera_info,
+            landmark
+        )
+
+        if observation is None:
+            return
+
+        self.measurement_update(observation=observation, landmark=landmark)
+    
+    def calculate_effective_sample_size(self):
+        """Calculate the effective number of particles."""
+        return 1.0 / np.sum(self.weights ** 2)
 
     def camera_info_callback(self, msg):
         self.fx = msg.p[0]
         self.cx = msg.p[2]
         self.fy = msg.p[5]
         self.cy = msg.p[6]
+
+        self.camera_info = msg
 
         if self.fx <= 0 or self.fy <= 0:
             self.get_logger().warning('Invalid camera intrinsic parameters')
@@ -394,6 +438,262 @@ class ParticleFiltering(Node):
             label.scale.z = 0.3
         self.landmarks_pub.publish(msg)
 
+    @staticmethod
+    def normalize_angle(angle):
+        """Normalize an angle to [-pi, pi]."""
+        return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+    def odom_callback(self, msg):
+        """Calculate relative robot motion from consecutive odometry messages."""
+
+        # Extract the robot's current position in the odom frame.
+        position = msg.pose.pose.position
+        orientation = msg.pose.pose.orientation
+
+        current_x = position.x
+        current_y = position.y
+
+        # Convert quaternion orientation to yaw.
+        qx = orientation.x
+        qy = orientation.y
+        qz = orientation.z
+        qw = orientation.w
+
+        current_yaw = math.atan2(
+            2.0 * (qw * qz + qx * qy),
+            1.0 - 2.0 * (qy * qy + qz * qz)
+        )
+
+        current_pose = (current_x, current_y, current_yaw)
+
+        # The first message establishes our odometry reference.
+        if self.previous_odom_pose is None:
+            self.previous_odom_pose = current_pose
+            self.get_logger().info('Received initial odometry pose')
+            return
+
+        # Retrieve previous odometry pose.
+        previous_x, previous_y, previous_yaw = self.previous_odom_pose
+
+        # Calculate displacement in the odom frame.
+        dx_odom = current_x - previous_x
+        dy_odom = current_y - previous_y
+
+        # Calculate change in orientation.
+        delta_yaw = self.normalize_angle(
+            current_yaw - previous_yaw
+        )
+
+        # Express translation in the robot's previous local frame.
+        cos_yaw = math.cos(previous_yaw)
+        sin_yaw = math.sin(previous_yaw)
+
+        dx_body = cos_yaw * dx_odom + sin_yaw * dy_odom
+        dy_body = -sin_yaw * dx_odom + cos_yaw * dy_odom
+
+        # Decompose motion into rotation, translation, rotation.
+        translation = math.hypot(dx_body, dy_body)
+
+        if translation > 1e-6:
+            rot1 = math.atan2(dy_body, dx_body)
+        else:
+            rot1 = 0.0
+
+        rot2 = self.normalize_angle(delta_yaw - rot1)
+
+        # Apply the measured motion to every particle.
+        self.motion_update(rot1, translation, rot2)
+
+        # Save the current pose for the next odometry message.
+        self.previous_odom_pose = current_pose
+
+    def motion_update(self, rot1, translation, rot2):
+        """Apply noisy odometry motion to every particle."""
+
+        # Calculate motion uncertainty.
+        rot1_variance = (
+            self.alpha1 * rot1**2
+            + self.alpha2 * translation**2
+        )
+
+        translation_variance = (
+            self.alpha3 * translation**2
+            + self.alpha4 * (rot1**2 + rot2**2)
+        )
+
+        rot2_variance = (self.alpha1 * rot2**2 + self.alpha2 * translation**2)
+
+        # Sample independent motion noise for each particle.
+        rot1_hat = rot1 + self.rng.normal(
+            0.0,
+            math.sqrt(rot1_variance),
+            self.particle_count
+        )
+
+        translation_hat = translation + self.rng.normal(
+            0.0,
+            math.sqrt(translation_variance),
+            self.particle_count
+        )
+
+        rot2_hat = rot2 + self.rng.normal(
+            0.0,
+            math.sqrt(rot2_variance),
+            self.particle_count
+        )
+
+        # Retrieve each particle's current orientation.
+        particle_yaw = self.particles[:, 2]
+
+        # Update particle positions.
+        self.particles[:, 0] += (
+            translation_hat * np.cos(particle_yaw + rot1_hat)
+        )
+
+        self.particles[:, 1] += (
+            translation_hat * np.sin(particle_yaw + rot1_hat)
+        )
+
+        # Update particle orientations.
+        self.particles[:, 2] = (
+            particle_yaw + rot1_hat + rot2_hat
+        )
+
+        # Keep all particle orientations within [-pi, pi].
+        self.particles[:, 2] = (
+            (self.particles[:, 2] + math.pi) % (2.0 * math.pi)
+            - math.pi
+        )
+
+    def get_observed_bearing(self, msg):
+        """Calculate landmark bearing from the bounding rectangle of image points."""
+
+        if len(msg.points) == 0:
+            return None
+
+        u_values = [point.x for point in msg.points]
+
+        u_min = min(u_values)
+        u_max = max(u_values)
+
+        u_center = (u_min + u_max) / 2.0
+
+        bearing = -math.atan2(
+            u_center - self.cx,
+            self.fx
+        )
+
+        return self.normalize_angle(bearing)
+
+    def measurement_update(self, observation, landmark):
+
+        # Predict range and bearing for every particle.
+        prediction = predict_measurement(
+            self.particles,
+            landmark,
+            camera_x=self.camera_x,
+            camera_y=self.camera_y,
+            camera_yaw=self.camera_yaw
+        )
+
+        # Calculate range and bearing residuals.
+        residual = measurement_residual(observation, prediction)
+
+        # Select measurement covariance using observed distance.
+        covariance = self.get_measurement_covariance(observation[0])
+
+        if covariance is None:
+            return
+
+        variances = np.diag(covariance)
+
+        # Calculate log likelihood for each particle.
+        log_likelihood = -0.5 * np.sum(residual**2 / variances + np.log(2.0 * math.pi * variances), axis=1)
+
+        # Update particle weights in log space.
+        log_weights = np.log(np.maximum(self.weights, 1e-300))
+
+        log_weights += log_likelihood
+
+        # Normalize weights.
+        max_log_weight = np.max(log_weights)
+        weights = np.exp(log_weights - max_log_weight)
+
+        weight_sum = np.sum(weights)
+
+        if not np.isfinite(weight_sum) or weight_sum <= 0.0:
+            self.get_logger().warning(
+                'Invalid weights; resetting to uniform weights.'
+            )
+            self.weights.fill(1.0 / len(self.weights))
+            return
+
+        self.weights = weights / weight_sum
+
+        # Calculate effective sample size.
+        ess = self.calculate_effective_sample_size()
+
+        self.get_logger().info(
+            f'Measurement update complete: '
+            f'ESS={ess:.1f}/{self.particle_count}'
+        )
+
+        if ess < self.particle_count / 2.0:
+            self.systematic_resample()
+
+        ess = self.calculate_effective_sample_size()
+
+        unique_particles = len(
+            np.unique(
+                np.round(self.particles, decimals=5),
+                axis=0
+            )
+        )
+
+        self.get_logger().info(
+            f'ESS={ess:.1f}/{self.particle_count}, '
+            f'Unique particles={unique_particles}/{self.particle_count}'
+        )
+
+    def get_measurement_covariance(self, distance):
+
+        if 1.0 <= distance < 4.0:
+            var_r = 0.045547
+            var_bearing = 0.00001468
+
+        elif 4.0 <= distance < 6.5:
+            var_r = 0.197681
+            var_bearing = 0.00003505
+
+        elif 6.5 <= distance <= 15.0:
+            var_r = 0.693061
+            var_bearing = 0.00002313
+
+        else:
+            self.get_logger().warning(
+                f'Distance {distance:.2f} m outside calibrated range'
+            )
+            return None
+
+        return np.diag([var_r, var_bearing])
+
+    def systematic_resample(self):
+        """Resample particles proportionally to their weights."""
+        count = len(self.particles)
+        positions = (
+            self.rng.random() + np.arange(count)
+        ) / count
+        cumulative_weights = np.cumsum(self.weights)
+        cumulative_weights[-1] = 1.0
+        indices = np.searchsorted(
+            cumulative_weights,
+            positions,
+            side='right',
+        )
+
+        self.particles = self.particles[indices].copy()
+        self.weights.fill(1.0 / count)
+        
 def main():
     rclpy.init()
     particle_filtering = ParticleFiltering()
