@@ -74,10 +74,25 @@ class ParticleFiltering(Node):
         self.rng = np.random.default_rng(
             None if random_seed < 0 else random_seed
         )
+
         self.initialize_particles()
+        self.start_time = time.monotonic()
+
         self.get_logger().info(
             f'Initialized {self.particle_count} particles in '
             f'x=[{self.x_min}, {self.x_max}], y=[{self.y_min}, {self.y_max}]'
+        )
+        self.get_logger().info(
+            f'Particle distribution: '
+            f'x=[{self.particles[:, 0].min():.2f}, '
+            f'{self.particles[:, 0].max():.2f}], '
+            f'y=[{self.particles[:, 1].min():.2f}, '
+            f'{self.particles[:, 1].max():.2f}]'
+        )
+        self.get_logger().info(
+            f'Particle standard deviation: '
+            f'x={np.std(self.particles[:, 0]):.2f}, '
+            f'y={np.std(self.particles[:, 1]):.2f}'
         )
 
         # Visualization parameters
@@ -121,6 +136,12 @@ class ParticleFiltering(Node):
                 'publishing particles without filter updates.'
             )
             return
+
+        self.declare_parameter('initialization_delay', 3.0)                                             # this delay gives some time for RVIZ2 to show the initialization of particles before it they start updating
+        
+        self.initialization_delay = float(
+            self.get_parameter('initialization_delay').value
+        )
 
         # Filter tuning parameters
         self.declare_parameter('landmarks_used', 'all')                                                 # all, or e.g. 'cyan,red'
@@ -267,6 +288,10 @@ class ParticleFiltering(Node):
             raise KeyError(f'No landmark of color "{color}" is in the map') from error
 
     def vision_corners_callback(self, msg, landmark_color):
+
+        if time.monotonic() - self.start_time < self.initialization_delay:
+            return
+
         num_points = len(msg.points)
 
         if num_points == 0:
@@ -372,6 +397,92 @@ class ParticleFiltering(Node):
             self.particle_count,
             1.0 / self.particle_count,
         )
+
+    def valid_positions_mask(self, positions):
+        """Return a boolean mask identifying positions outside all landmarks."""
+
+        valid = np.ones(len(positions), dtype=bool)
+
+        for landmark in self.landmarks.values():
+
+            position = landmark['position']
+
+            clearance = (
+                landmark['dimensions']['radius']
+                + self.robot_radius
+                + self.safety_margin
+            )
+
+            dx = positions[:, 0] - position['x']
+            dy = positions[:, 1] - position['y']
+
+            valid &= dx * dx + dy * dy >= clearance * clearance
+
+        return valid
+
+    def calculate_collision_fraction(self, start, end):
+        """
+        Calculate the earliest fraction of the motion at which
+        a particle intersects a landmark's clearance region.
+
+        Returns:
+            Array of collision fractions.
+            1.0 means no collision.
+            0.0 means collision at the starting position.
+        """
+
+        count = len(start)
+
+        displacement = end - start
+
+        a = np.sum(displacement ** 2, axis=1)
+
+        earliest_collision = np.ones(count)
+
+        for landmark in self.landmarks.values():
+
+            position = landmark['position']
+
+            clearance = (landmark['dimensions']['radius'] + self.robot_radius + self.safety_margin)
+
+            center = np.array([position['x'], position['y']])
+
+            relative = start - center
+
+            b = 2.0 * np.sum(relative * displacement, axis=1)
+
+            c = (np.sum(relative ** 2, axis=1) - clearance ** 2)
+
+            discriminant = b ** 2 - 4.0 * a * c
+
+            intersects = ((a > 1e-12) & (discriminant >= 0.0))
+
+            sqrt_discriminant = np.sqrt(np.maximum(discriminant, 0.0))
+
+            t_entry = (-b - sqrt_discriminant) / (2.0 * np.maximum(a, 1e-12))
+
+            collision = (
+                intersects
+                & (c >= 0.0)
+                & (t_entry >= 0.0)
+                & (t_entry <= 1.0)
+            )
+
+            # Handle particles that already start inside a clearance region.
+            already_inside = c < 0.0
+
+            t_collision = np.where(
+                already_inside,
+                0.0,
+                np.where(collision, t_entry, 1.0)
+            )
+
+            earliest_collision = np.minimum(
+                earliest_collision,
+                t_collision
+            )
+
+        return earliest_collision
 
     def publish_particles(self):
         """Publish the current particle cloud for RViz."""
@@ -562,62 +673,61 @@ class ParticleFiltering(Node):
         self.publish_pose()
 
     def motion_update(self, rot1, translation, rot2):
-        """Apply noisy odometry motion to every particle."""
+        """Apply noisy odometry motion while enforcing landmark clearance."""
 
         # Calculate motion uncertainty.
-        rot1_variance = (
-            self.alpha1 * rot1**2
-            + self.alpha2 * translation**2
-        )
+        rot1_variance = (self.alpha1 * rot1**2 + self.alpha2 * translation**2)
 
-        translation_variance = (
-            self.alpha3 * translation**2
-            + self.alpha4 * (rot1**2 + rot2**2)
-        )
+        translation_variance = (self.alpha3 * translation**2 + self.alpha4 * (rot1**2 + rot2**2))
 
-        rot2_variance = (self.alpha1 * rot2**2 + self.alpha2 * translation**2)
+        rot2_variance = (self.alpha1 * rot2**2+ self.alpha2 * translation**2)
 
-        # Sample independent motion noise for each particle.
-        rot1_hat = rot1 + self.rng.normal(
-            0.0,
-            math.sqrt(rot1_variance),
-            self.particle_count
-        )
+        count = len(self.particles)
 
-        translation_hat = translation + self.rng.normal(
-            0.0,
-            math.sqrt(translation_variance),
-            self.particle_count
-        )
+        # Sample independent motion noise.
+        rot1_hat = rot1 + self.rng.normal(0.0, math.sqrt(rot1_variance), count)
 
-        rot2_hat = rot2 + self.rng.normal(
-            0.0,
-            math.sqrt(rot2_variance),
-            self.particle_count
-        )
+        translation_hat = translation + self.rng.normal(0.0, math.sqrt(translation_variance), count)
 
-        # Retrieve each particle's current orientation.
+        rot2_hat = rot2 + self.rng.normal(0.0, math.sqrt(rot2_variance), count)
+
+        # Save previous particle positions
+        previous_positions = self.particles[:, 0:2].copy()
+
         particle_yaw = self.particles[:, 2]
 
-        # Update particle positions.
-        self.particles[:, 0] += (
-            translation_hat * np.cos(particle_yaw + rot1_hat)
+        # Calculate proposed positions
+        proposed_positions = previous_positions.copy()
+
+        proposed_positions[:, 0] += (translation_hat * np.cos(particle_yaw + rot1_hat))
+
+        proposed_positions[:, 1] += (translation_hat * np.sin(particle_yaw + rot1_hat))
+
+        # Check for collisions along the entire movement path
+        collision_fraction = self.calculate_collision_fraction(previous_positions, proposed_positions)
+
+        # Stop particles just before their first collision
+        displacement = proposed_positions - previous_positions
+
+        travel_distance = np.linalg.norm(displacement, axis=1)
+
+        epsilon = 0.001                                                                                 # 1 mm clearance from collision boundary
+
+        safe_fraction = np.where(
+            collision_fraction < 1.0,
+            np.maximum(
+                0.0,
+                collision_fraction - epsilon / np.maximum(travel_distance, 1e-12)
+            ),
+            1.0
         )
 
-        self.particles[:, 1] += (
-            translation_hat * np.sin(particle_yaw + rot1_hat)
-        )
+        self.particles[:, 0:2] = (previous_positions + displacement * safe_fraction[:, np.newaxis])
 
         # Update particle orientations.
-        self.particles[:, 2] = (
-            particle_yaw + rot1_hat + rot2_hat
-        )
+        self.particles[:, 2] = (particle_yaw + rot1_hat + rot2_hat)
 
-        # Keep all particle orientations within [-pi, pi].
-        self.particles[:, 2] = (
-            (self.particles[:, 2] + math.pi) % (2.0 * math.pi)
-            - math.pi
-        )
+        self.particles[:, 2] = ((self.particles[:, 2] + math.pi) % (2.0 * math.pi) - math.pi)
 
     def get_observed_bearing(self, msg):
         """Calculate landmark bearing from the bounding rectangle of image points."""
@@ -734,10 +844,27 @@ class ParticleFiltering(Node):
         self.particles = self.particles[indices].copy()
         self.weights.fill(1.0 / count)
 
-        # Spread the copies apart slightly so they do not collapse to one
-        self.particles[:, 0:2] += self.rng.normal(0.0, self.jitter_xy, (count, 2))
+        # Save valid positions before jitter
+        previous_positions = self.particles[:, 0:2].copy()
+
+        # Apply position jitter
+        self.particles[:, 0:2] += self.rng.normal(
+            0.0,
+            self.jitter_xy,
+            (count, 2)
+        )
+
+        # Reject jittered positions that violate landmark clearance
+        valid = self.valid_positions_mask(
+            self.particles[:, 0:2]
+        )
+
+        self.particles[~valid, 0:2] = previous_positions[~valid]
+
+        # Apply orientation jitter.
         self.particles[:, 2] = self.normalize_angle(
-            self.particles[:, 2] + self.rng.normal(0.0, self.jitter_yaw, count)
+            self.particles[:, 2]
+            + self.rng.normal(0.0, self.jitter_yaw, count)
         )
 
     def publish_pose(self, force=False):
