@@ -1,339 +1,198 @@
+"""Collect timestamp-matched landmark residuals for PF calibration (Test 0)."""
+import csv
+import json
+import math
+from pathlib import Path
+
+import numpy as np
 import rclpy
 from rclpy.node import Node
-from rclpy.time import Time
-import math
-from prob_rob_msgs.msg import Point2DArrayStamped
-
+from rclpy.executors import ExternalShutdownException
+from rclpy.qos import qos_profile_sensor_data
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import CameraInfo
 from std_msgs.msg import Float64
-from geometry_msgs.msg import PoseStamped
-from geometry_msgs.msg import PoseArray
+from prob_rob_msgs.msg import Point2DArrayStamped
+from message_filters import Subscriber, ApproximateTimeSynchronizer
 
-heartbeat_period = 0.1
+from particle_filtering.measurement import (
+    measure_landmark, predict_measurement, measurement_residual,
+)
 
-def estimate_distance_bearing(height_pixels, center_x, fx, fy, cx, landmark_height):
+COLORS = 'red,green,yellow,magenta,cyan'
+FIELDS = [
+    'timestamp', 'timestamp_ns', 'ground_truth_timestamp_ns', 'color',
+    'true_range', 'true_bearing', 'measured_range', 'measured_bearing',
+    'range_error', 'bearing_error', 'sync_dt',
+    'robot_x', 'robot_y', 'robot_yaw', 'pixel_height', 'num_corners',
+]
 
-        if height_pixels <= 0:
-            return None
 
-        theta = math.atan((cx - center_x) / fx)
+def stamp_ns(msg):
+    return msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
 
-        distance = (fy * landmark_height / (height_pixels * math.cos(theta)))
 
-        return distance, theta
+def pose_to_array(msg):
+    p, q = msg.pose.position, msg.pose.orientation
+    quat = np.array([q.x, q.y, q.z, q.w], dtype=float)
+    norm = np.linalg.norm(quat)
+    if not np.isfinite(norm) or norm < 1e-12:
+        return None
+    x, y, z, w = quat / norm
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y*y + z*z))
+    result = np.array([p.x, p.y, yaw], dtype=float)
+    return result if np.all(np.isfinite(result)) else None
+
 
 class LandmarkMeasurementError(Node):
-
     def __init__(self):
         super().__init__('landmark_measurement_error')
-        self.log = self.get_logger()
-        self.timer = self.create_timer(heartbeat_period, self.heartbeat)
+        default_map = str(Path(get_package_share_directory('prob_rob_labs'))
+                          / 'config' / 'landmark_map.json')
+        self.declare_parameter('map_file', default_map)
+        self.declare_parameter('landmarks_used', COLORS)
+        self.declare_parameter('reject_edge', True)
+        self.declare_parameter('min_update_interval', 0.2)
+        self.declare_parameter('sync_slop', 0.02)
+        self.declare_parameter('csv_file', 'measurement_errors.csv')
 
-        self.declare_parameter('landmark_color', 'cyan')   
-        self.declare_parameter('landmark_height', 0.5)
-        self.declare_parameter('image_width', 640)
-        self.declare_parameter('image_height', 480)
-        self.declare_parameter('margin', 10)
+        self.reject_edge = self.get_parameter('reject_edge').value
+        self.interval = float(self.get_parameter('min_update_interval').value)
+        self.slop = float(self.get_parameter('sync_slop').value)
+        if not math.isfinite(self.interval) or self.interval < 0:
+            raise ValueError('min_update_interval must be finite and >= 0')
+        if not math.isfinite(self.slop) or not 0 < self.slop <= 0.02:
+            raise ValueError('sync_slop must be in (0, 0.02] seconds')
+        self.interval_ns = round(self.interval * 1e9)
+        self.slop_ns = round(self.slop * 1e9)
+        with open(self.get_parameter('map_file').value, encoding='utf-8') as f:
+            map_data = json.load(f)
+        self.landmarks = map_data['landmarks']
+        self.colors = list(dict.fromkeys(c.strip() for c in
+            self.get_parameter('landmarks_used').value.split(',') if c.strip()))
+        if not self.colors or any(c not in self.landmarks for c in self.colors):
+            raise ValueError('landmarks_used must contain valid map colors')
+        self.camera_info = None
+        self.last_stamp = {}
+        self.counts = dict.fromkeys(self.colors, 0)
+        self.rejected = dict.fromkeys(self.colors, 0)
+        self.throttled = dict.fromkeys(self.colors, 0)
 
-        self.landmark_color = self.get_parameter('landmark_color').value
-        self.landmark_height = self.get_parameter('landmark_height').value
-        self.image_width = self.get_parameter('image_width').value
-        self.image_height = self.get_parameter('image_height').value
-        self.margin = self.get_parameter('margin').value
-
-        self.last_measurement_time = None
-        self.measurement_timeout = 0.5
-
-        topic = f'/vision_{self.landmark_color}/corners'                                                # topic of the corners of the landmark to listen to
-
-        self.vision_corners = self.create_subscription(
-            Point2DArrayStamped,
-            topic,                                                                                      # topic to listen to
-            self.vision_corners_callback,
-            10
-        )
-
-        self.camera_info = self.create_subscription(
-            CameraInfo,
-            '/camera/camera_info',
-            self.camera_info_callback,
-            10
-        )
-
-        self.distance_pub = self.create_publisher(
-            Float64,
-            '/landmark/distance',
-            10
-        )
-
-        self.bearing_pub = self.create_publisher(
-            Float64,
-            '/landmark/bearing',
-            10
-        )
-
-        self.fx = None
-        self.fy = None
-        self.cx = None
-        self.cy = None
-        self.camera_info_received = False
-
-        self.measured_distance = None
-        self.measured_bearing = None
-        self.robot_pose = None
-        self.landmark_poses = None
-
-        self.landmark_indices = {
-            'red': 1,
-            'green': 2,
-            'yellow': 3,
-            'magenta': 4,
-            'cyan': 5
-        }
-
-        if self.landmark_color not in self.landmark_indices:
-            raise ValueError(
-                f'Invalid landmark_color: {self.landmark_color}'
+        self.camera_info_sub = self.create_subscription(
+            CameraInfo, '/camera/camera_info', self.camera_info_callback,
+            qos_profile_sensor_data)
+        self.truth_sub = Subscriber(self, PoseStamped,
+            '/tb3/ground_truth/pose', qos_profile=qos_profile_sensor_data)
+        self.corner_subs = {}
+        self.syncs = {}
+        self.error_pubs = {}
+        for color in self.colors:
+            self.corner_subs[color] = Subscriber(self, Point2DArrayStamped,
+                f'/vision_{color}/corners', qos_profile=qos_profile_sensor_data)
+            sync = ApproximateTimeSynchronizer(
+                [self.corner_subs[color], self.truth_sub],
+                queue_size=100, slop=self.slop)
+            sync.registerCallback(self.synced_callback, color)
+            self.syncs[color] = sync
+            self.error_pubs[color] = (
+                self.create_publisher(Float64, f'/landmark/{color}/distance_error', 10),
+                self.create_publisher(Float64, f'/landmark/{color}/bearing_error', 10),
             )
 
-        self.landmark_index = self.landmark_indices[self.landmark_color]
-
-        self.camera_offset_x = 0.076
-        self.camera_offset_y = 0.0
-
-        self.distance_sub = self.create_subscription(
-            Float64,
-            '/landmark/distance',
-            self.distance_callback,
-            10
-        )
-
-        self.bearing_sub = self.create_subscription(
-            Float64,
-            '/landmark/bearing',
-            self.bearing_callback,
-            10
-        )
-
-        self.ground_truth_sub = self.create_subscription(
-            PoseStamped,
-            '/tb3/ground_truth/pose',
-            self.ground_truth_callback,
-            10
-        )
-
-        self.landmark_pose_sub = self.create_subscription(
-            PoseArray,
-            '/world/default/pose/info',
-            self.landmark_pose_callback,
-            10
-        )
-
-        self.distance_error_pub = self.create_publisher(
-            Float64,
-            '/landmark/distance_error',
-            10
-        )
-
-        self.bearing_error_pub = self.create_publisher(
-            Float64,
-            '/landmark/bearing_error',
-            10
-        )
+        self.csv_path = Path(self.get_parameter('csv_file').value).expanduser().resolve()
+        self.csv_path.parent.mkdir(parents=True, exist_ok=True)
+        # Exclusive creation prevents accidental loss of previous runs.
+        self.csv_handle = self.csv_path.open('x', newline='', encoding='utf-8')
+        self.writer = csv.DictWriter(self.csv_handle, fieldnames=FIELDS)
+        self.writer.writeheader()
+        self.csv_handle.flush()
+        self.get_logger().info(f'Logging {self.colors} to {self.csv_path}')
+        self.get_logger().info(f'reject_edge={self.reject_edge}, '
+                               f'slop={self.slop}, interval={self.interval}')
 
     def camera_info_callback(self, msg):
-        self.fx = msg.p[0]
-        self.cx = msg.p[2]
-        self.fy = msg.p[5]
-        self.cy = msg.p[6]
+        self.camera_info = msg
 
-        self.camera_info_received = True
-
-    def vision_corners_callback(self, msg):
-        if not msg.points:
-            self.get_logger().debug(
-                f'No corners detected for {self.landmark_color}'
-            )
+    def synced_callback(self, corners, truth, color):
+        t_camera, t_truth = stamp_ns(corners), stamp_ns(truth)
+        dt_ns = abs(t_camera - t_truth)
+        if dt_ns > self.slop_ns:
+            self.rejected[color] += 1
+            return
+        prev = self.last_stamp.get(color)
+        if prev is not None and (t_camera <= prev or t_camera - prev < self.interval_ns):
+            self.throttled[color] += 1
             return
 
-        if not self.camera_info_received:
-            self.get_logger().debug('Waiting for camera calibration...')
+        landmark = self.landmarks[color]
+        observed = measure_landmark(corners, self.camera_info, landmark,
+                                    reject_edge=self.reject_edge)
+        pose = pose_to_array(truth)
+        if observed is None or pose is None:
+            self.rejected[color] += 1
+            return
+        predicted = predict_measurement(pose, landmark)
+        error = measurement_residual(observed, predicted)
+        if not np.all(np.isfinite(error)):
+            self.rejected[color] += 1
             return
 
-        min_x = min(point.x for point in msg.points)
-        max_x = max(point.x for point in msg.points)
-        min_y = min(point.y for point in msg.points)
-        max_y = max(point.y for point in msg.points)
+        ys = [point.y for point in corners.points]
+        self.writer.writerow({
+            'timestamp': f'{t_camera // 10**9}.{t_camera % 10**9:09d}',
+            'timestamp_ns': t_camera,
+            'ground_truth_timestamp_ns': t_truth,
+            'color': color,
+            'true_range': float(predicted[0]),
+            'true_bearing': float(predicted[1]),
+            'measured_range': float(observed[0]),
+            'measured_bearing': float(observed[1]),
+            'range_error': float(error[0]),
+            'bearing_error': float(error[1]),
+            'sync_dt': dt_ns / 1e9,
+            'robot_x': float(pose[0]),
+            'robot_y': float(pose[1]),
+            'robot_yaw': float(pose[2]),
+            'pixel_height': max(ys) - min(ys),
+            'num_corners': len(ys),
+        })
+        self.csv_handle.flush()
+        self.last_stamp[color] = t_camera
+        self.counts[color] += 1
+        distance_pub, bearing_pub = self.error_pubs[color]
+        distance_pub.publish(Float64(data=float(error[0])))
+        bearing_pub.publish(Float64(data=float(error[1])))
+        if self.counts[color] == 1 or self.counts[color] % 100 == 0:
+            self.get_logger().info(
+                f'{color}: n={self.counts[color]}, true={predicted[0]:.3f} m, '
+                f'measured={observed[0]:.3f} m, '
+                f'e_r={error[0]:+.3f} m, e_phi={error[1]:+.4f} rad, '
+                f'dt={dt_ns / 1e6:.1f} ms')
 
-        height_pixels = max_y - min_y
-        center_x = (min_x + max_x) / 2.0
-
-        if (min_x <= self.margin or max_x >= self.image_width - self.margin):
-            self.get_logger().warning(f'Landmark is too close to the image boundary for {self.landmark_color}')
-            return
-        
-        measurement = estimate_distance_bearing(height_pixels, center_x, self.fx, self.fy, self.cx, self.landmark_height)
-
-        if measurement is None:
-            self.get_logger().warning(f'Failed to estimate distance and bearing for {self.landmark_color}')
-            return
-
-        self.get_logger().info(
-            f'Number of detected corners: {len(msg.points)}'
-        )
-
-        distance, theta = measurement
-
-        distance_msg = Float64()
-        distance_msg.data = float(distance)
-        self.distance_pub.publish(distance_msg)
-
-        bearing_msg = Float64()
-        bearing_msg.data = float(theta)
-        self.bearing_pub.publish(bearing_msg)
-
-        self.get_logger().info(
-            f'{self.landmark_color}: min_x={min_x:.2f}, max_x={max_x:.2f}, '
-            f'min_y={min_y:.2f}, max_y={max_y:.2f}, '
-            f'height={height_pixels:.2f}, '
-            f'vertical symmetry axis={center_x:.2f}, '
-            f'distance={distance:.2f} m, ' 
-            f'bearing={theta:.2f} radians or {math.degrees(theta):.2f} degrees'
-        )
-
-    def heartbeat(self):
-        self.get_logger().info('heartbeat')
-        self.calculate_errors()
-
-    def distance_callback(self, msg):
-        self.measured_distance = msg.data
-        self.get_logger().info(
-            f'Measured distance: {self.measured_distance:.3f} m'
-        )
-
-    def bearing_callback(self, msg):
-        self.measured_bearing = msg.data
-        self.get_logger().info(
-            f'Measured bearing: {self.measured_bearing:.3f} rad'
-        )
-        self.last_measurement_time = self.get_clock().now()
-
-    def landmark_pose_callback(self, msg):
-        self.landmark_poses = msg
-        self.get_logger().info(
-            f'Received landmark poses: {len(self.landmark_poses.poses)}'
-        )
-        # self.calculate_errors()
-
-    def ground_truth_callback(self, msg):
-        self.robot_pose = msg
-        self.get_logger().info(
-            f'Received ground truth pose: ({self.robot_pose.pose.position.x:.3f}, {self.robot_pose.pose.position.y:.3f})'
-        )
-
-    def calculate_errors(self):
-        if (self.measured_distance is None or self.measured_bearing is None or self.robot_pose is None or self.landmark_poses is None): 
-            self.get_logger().warn(
-                    'Waiting for measurements, robot pose, or landmark poses'
-            )
-            return
-
-        if len(self.landmark_poses.poses) <= 5:
-            return
-
-        if self.measured_distance is None:
-            self.get_logger().warn('Missing measured distance')
-            return
-
-        if self.measured_bearing is None:
-            self.get_logger().warn('Missing measured bearing')
-            return
-
-        if self.robot_pose is None:
-            self.get_logger().warn('Missing robot pose')
-            return
-
-        if self.landmark_poses is None:
-            self.get_logger().warn('Missing landmark poses')
-            return
-
-        if self.last_measurement_time is None:
-            return
-
-        elapsed = (
-            self.get_clock().now() - self.last_measurement_time
-        ).nanoseconds / 1e9
-
-        if elapsed > self.measurement_timeout:
-            return
-
-        landmark = self.landmark_poses.poses[self.landmark_index]
-
-        landmark_x = landmark.position.x
-        landmark_y = landmark.position.y
-
-        robot_x = self.robot_pose.pose.position.x
-        robot_y = self.robot_pose.pose.position.y
-
-        q = self.robot_pose.pose.orientation
-
-        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y**2 + q.z**2))
-
-        dx = landmark_x - robot_x
-        dy = landmark_y - robot_y
-
-        # Transform landmark position into robot/camera frame
-        landmark_robot_x = (
-            math.cos(yaw) * dx + math.sin(yaw) * dy
-        )
-        
-        landmark_robot_y = (
-            -math.sin(yaw) * dx + math.cos(yaw) * dy
-        )
-
-        true_distance = math.sqrt(
-            landmark_robot_x**2 +
-            landmark_robot_y**2
-        )
-
-        distance_error = (self.measured_distance - true_distance)
-
-        true_bearing = math.atan2(landmark_robot_y, landmark_robot_x)
-
-        bearing_error = math.atan2(
-            math.sin(self.measured_bearing - true_bearing),
-            math.cos(self.measured_bearing - true_bearing)
-        )
-
-        distance_error_msg = Float64()
-        distance_error_msg.data = distance_error
-        self.distance_error_pub.publish(distance_error_msg)
-
-        bearing_error_msg = Float64()
-        bearing_error_msg.data = bearing_error
-        self.bearing_error_pub.publish(bearing_error_msg)
-
-        self.get_logger().info(
-            f'For landmark={self.landmark_color}: '
-            f'measured_distance={self.measured_distance:.6f},'
-            f'measured_bearing={self.measured_bearing:.6f},'
-            f'true_distance={true_distance:.6f},'
-            f'true_bearing={true_bearing:.6f},'
-            f'distance error = {distance_error:.3f} m, '
-            f'bearing error = {bearing_error:.3f} rad '
-            f'({math.degrees(bearing_error):.2f} deg)'
-        )
-
-    def spin(self):
-        rclpy.spin(self)
+    def close_csv(self):
+        if not self.csv_handle.closed:
+            self.csv_handle.close()
+            print(f'Saved rows: {self.counts}; rejected matched pairs: {self.rejected}; '
+                  f'throttled: {self.throttled}; file: {self.csv_path}')
 
 
-def main():
-    rclpy.init()
-    landmark_measurement_error = LandmarkMeasurementError()
-    landmark_measurement_error.spin()
-    landmark_measurement_error.destroy_node()
-    rclpy.shutdown()
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = LandmarkMeasurementError()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    except ExternalShutdownException:
+        pass
+    finally:
+        if node is not None:
+            node.close_csv()
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
