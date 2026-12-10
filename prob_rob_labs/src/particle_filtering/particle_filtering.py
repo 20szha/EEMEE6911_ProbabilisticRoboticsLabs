@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import time
 
 import rclpy
 from ament_index_python.packages import get_package_share_directory
@@ -121,6 +122,34 @@ class ParticleFiltering(Node):
             )
             return
 
+        # Filter tuning parameters
+        self.declare_parameter('landmarks_used', 'all')                                                 # all, or e.g. 'cyan,red'
+        self.declare_parameter('min_update_interval', 0.2)                                              # s, per landmark
+        self.declare_parameter('sigma_range_floor', 0.2)                                                # m -- need to add a floor to set a minimum assumed measurement uncertainty, which makes the likelihood less sharp and reduces weight collapse when measurements are noisy or imperfect and prevents overconfident updates
+        self.declare_parameter('sigma_bearing_floor', 0.05)                                             # rad -- need to add a floor to set a minimum assumed measurement uncertainty, which makes the likelihood less sharp and reduces weight collapse when measurements are noisy or imperfect and prevents overconfident updates
+        self.declare_parameter('jitter_xy', 0.03)                                                       # m -- adds a small random perturbation after resampling so duplicated particles don’t remain exactly on top of one another
+        self.declare_parameter('jitter_yaw', 0.01)                                                      # rad -- adds a small random perturbation after resampling so duplicated particles don’t remain exactly on top of one another
+
+        self.min_update_interval = float(self.get_parameter('min_update_interval').value)
+        self.sigma_range_floor = float(self.get_parameter('sigma_range_floor').value)
+        self.sigma_bearing_floor = float(self.get_parameter('sigma_bearing_floor').value)
+        self.jitter_xy = float(self.get_parameter('jitter_xy').value)
+        self.jitter_yaw = float(self.get_parameter('jitter_yaw').value)
+
+        landmarks_used = str(self.get_parameter('landmarks_used').value).strip()
+        if landmarks_used.lower() in ('', 'all'):
+            self.used_colors = list(self.landmarks)
+        else:
+            self.used_colors = [c.strip() for c in landmarks_used.split(',') if c.strip()]
+
+        self.last_update_time = {}
+        self.last_stamp = None
+        self.last_pose_time = None
+
+        self.pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/particle_filter/pose', 10)
+        self.update_ms_pub = self.create_publisher(Float64, '/particle_filter/update_ms', 10)
+        self.n_eff_pub = self.create_publisher(Float64, '/particle_filter/n_eff', 10)
+
         self.camera_info = None
         self.camera_info_sub = self.create_subscription(
             CameraInfo,
@@ -131,7 +160,7 @@ class ParticleFiltering(Node):
 
         self.vision_subscriptions = {}
 
-        for color in self.landmarks:
+        for color in self.used_colors:
             topic = f'/vision_{color}/corners'
 
             self.vision_subscriptions[color] = self.create_subscription(
@@ -161,6 +190,11 @@ class ParticleFiltering(Node):
         self.alpha2 = float(self.get_parameter('alpha2').value)
         self.alpha3 = float(self.get_parameter('alpha3').value)
         self.alpha4 = float(self.get_parameter('alpha4').value)
+
+        self.declare_parameter('min_motion_translation', 0.01)                                          # m -- ignore translations smaller than 1 cm since the robot wiggles in place and can cause measurements updates from insignificant movements
+        self.declare_parameter('min_motion_rotation', 0.01)                                             # rad -- ignore rotations smaller than 0.01 rad since the robot wiggles in place and can cause measurements updates from insignificant movements
+        self.min_motion_translation = float(self.get_parameter('min_motion_translation').value)
+        self.min_motion_rotation = float(self.get_parameter('min_motion_rotation').value)
 
         self.odom_sub = self.create_subscription(
             Odometry,
@@ -247,6 +281,12 @@ class ParticleFiltering(Node):
             )
             return
 
+        # At most one update per landmark every min_update_interval seconds
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+        last = self.last_update_time.get(landmark_color)
+        if last is not None and 0.0 <= stamp - last < self.min_update_interval:
+            return
+
         landmark = self.get_landmark(landmark_color)
 
         observation = measure_landmark(
@@ -258,6 +298,8 @@ class ParticleFiltering(Node):
         if observation is None:
             return
 
+        self.last_update_time[landmark_color] = stamp
+        self.last_stamp = msg.header.stamp
         self.measurement_update(observation=observation, landmark=landmark)
     
     def calculate_effective_sample_size(self):
@@ -494,10 +536,19 @@ class ParticleFiltering(Node):
         # Decompose motion into rotation, translation, rotation.
         translation = math.hypot(dx_body, dy_body)
 
-        if translation > 1e-6:
-            rot1 = math.atan2(dy_body, dx_body)
+        # Wait until the robot has moved enough (motion accumulates meanwhile)
+        if (translation < self.min_motion_translation and abs(delta_yaw) < self.min_motion_rotation):
+            self.last_stamp = msg.header.stamp
+            self.publish_pose()
+            return
+
+        if translation < self.min_motion_translation:
+            rot1 = 0.0                                                                                  # turning in place
         else:
-            rot1 = 0.0
+            rot1 = math.atan2(dy_body, dx_body)
+            if abs(rot1) > math.pi / 2.0:                                                               # driving backwards
+                rot1 = self.normalize_angle(rot1 - math.pi)
+                translation = -translation
 
         rot2 = self.normalize_angle(delta_yaw - rot1)
 
@@ -506,6 +557,9 @@ class ParticleFiltering(Node):
 
         # Save the current pose for the next odometry message.
         self.previous_odom_pose = current_pose
+
+        self.last_stamp = msg.header.stamp
+        self.publish_pose()
 
     def motion_update(self, rot1, translation, rot2):
         """Apply noisy odometry motion to every particle."""
@@ -586,6 +640,7 @@ class ParticleFiltering(Node):
         return self.normalize_angle(bearing)
 
     def measurement_update(self, observation, landmark):
+        start = time.perf_counter()
 
         # Predict range and bearing for every particle.
         prediction = predict_measurement(
@@ -605,7 +660,10 @@ class ParticleFiltering(Node):
         if covariance is None:
             return
 
-        variances = np.diag(covariance)
+        variances = np.diag(covariance) + np.array([                                                    # covariance contains the measurement model’s baseline variances: range variance in m² and bearing variance in rad^2 and np.diag(covariance) extracts those two values
+            self.sigma_range_floor ** 2,                                                                
+            self.sigma_bearing_floor ** 2
+        ])
 
         # Calculate log likelihood for each particle.
         log_likelihood = -0.5 * np.sum(residual**2 / variances + np.log(2.0 * math.pi * variances), axis=1)
@@ -632,28 +690,13 @@ class ParticleFiltering(Node):
 
         # Calculate effective sample size.
         ess = self.calculate_effective_sample_size()
-
-        self.get_logger().info(
-            f'Measurement update complete: '
-            f'ESS={ess:.1f}/{self.particle_count}'
-        )
+        self.n_eff_pub.publish(Float64(data=float(ess)))
 
         if ess < self.particle_count / 2.0:
             self.systematic_resample()
 
-        ess = self.calculate_effective_sample_size()
-
-        unique_particles = len(
-            np.unique(
-                np.round(self.particles, decimals=5),
-                axis=0
-            )
-        )
-
-        self.get_logger().info(
-            f'ESS={ess:.1f}/{self.particle_count}, '
-            f'Unique particles={unique_particles}/{self.particle_count}'
-        )
+        self.publish_pose(force=True)
+        self.update_ms_pub.publish(Float64(data=1000.0 * (time.perf_counter() - start)))
 
     def get_measurement_covariance(self, distance):
 
@@ -670,9 +713,6 @@ class ParticleFiltering(Node):
             var_bearing = 0.00002313
 
         else:
-            self.get_logger().warning(
-                f'Distance {distance:.2f} m outside calibrated range'
-            )
             return None
 
         return np.diag([var_r, var_bearing])
@@ -693,6 +733,49 @@ class ParticleFiltering(Node):
 
         self.particles = self.particles[indices].copy()
         self.weights.fill(1.0 / count)
+
+        # Spread the copies apart slightly so they do not collapse to one
+        self.particles[:, 0:2] += self.rng.normal(0.0, self.jitter_xy, (count, 2))
+        self.particles[:, 2] = self.normalize_angle(
+            self.particles[:, 2] + self.rng.normal(0.0, self.jitter_yaw, count)
+        )
+
+    def publish_pose(self, force=False):
+        """Publish the weighted mean pose, at most 10 times per second."""
+        if self.last_stamp is None:
+            return
+
+        now = Time.from_msg(self.last_stamp).nanoseconds * 1e-9
+        if (not force and self.last_pose_time is not None
+                and 0.0 <= now - self.last_pose_time < 0.1):
+            return
+        self.last_pose_time = now
+
+        w = self.weights
+        x = float(np.dot(w, self.particles[:, 0]))
+        y = float(np.dot(w, self.particles[:, 1]))
+        yaw = math.atan2(
+            float(np.dot(w, np.sin(self.particles[:, 2]))),
+            float(np.dot(w, np.cos(self.particles[:, 2])))
+        )
+        dx = self.particles[:, 0] - x
+        dy = self.particles[:, 1] - y
+        dyaw = self.normalize_angle(self.particles[:, 2] - yaw)
+
+        msg = PoseWithCovarianceStamped()
+        msg.header.stamp = self.last_stamp
+        msg.header.frame_id = 'map'
+        msg.pose.pose.position.x = x
+        msg.pose.pose.position.y = y
+        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        covariance = [0.0] * 36
+        covariance[0] = float(np.dot(w, dx * dx))
+        covariance[1] = covariance[6] = float(np.dot(w, dx * dy))
+        covariance[7] = float(np.dot(w, dy * dy))
+        covariance[35] = float(np.dot(w, dyaw * dyaw))
+        msg.pose.covariance = covariance
+        self.pose_pub.publish(msg)
         
 def main():
     rclpy.init()
