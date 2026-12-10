@@ -769,7 +769,7 @@ class ParticleFiltering(Node):
         msg.pose.pose.position.y = y
         msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
         msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
-        covariance = [0.0] * 36
+        covariance = [0.0] * 36                                                                         # 6 degrees of freedom so 6x6 matrix
         covariance[0] = float(np.dot(w, dx * dx))
         covariance[1] = covariance[6] = float(np.dot(w, dx * dy))
         covariance[7] = float(np.dot(w, dy * dy))
