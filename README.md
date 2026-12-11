@@ -67,15 +67,13 @@ Terminal 2:
 ros2 launch prob_rob_labs particle_filtering_launch.py
 ```
 
-The launch file already contains the default configuration, including 5,000 particles, simulation time, and the Gaussian measurement model.
+The launch file already contains the default configuration, including 50,000 particles, simulation time, and the empirical measurement model.
 
-To use the empirical model instead, change only the likelihood model:
+To use the Gaussian model instead, change only the likelihood model:
 
 ```bash
-ros2 launch prob_rob_labs particle_filtering_launch.py likelihood_model:=empirical
+ros2 launch prob_rob_labs particle_filtering_launch.py likelihood_model:=gaussian
 ```
-
-Run only one particle filter instance at a time.
 
 ### 4. Visualize localization
 
@@ -103,7 +101,7 @@ ros2 run turtlebot3_teleop teleop_keyboard
 
 Move and rotate the robot to observe landmarks and monitor the evolution of the particle cloud and estimated pose.
 
-### 6. Evaluate localization (optional)
+### 6. Evaluate localization
 
 Terminal 5:
 
