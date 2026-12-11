@@ -148,6 +148,7 @@ class ParticleFiltering(Node):
 
         # Filter tuning parameters
         self.declare_parameter('landmarks_used', 'all')                                                 # all, or e.g. 'cyan,red'
+        self.declare_parameter('reject_edge', True)
         self.declare_parameter('min_update_interval', 0.2)                                              # s, per landmark
         self.declare_parameter('sigma_range_floor', 0.2)                                                # m -- need to add a floor to set a minimum assumed measurement uncertainty, which makes the likelihood less sharp and reduces weight collapse when measurements are noisy or imperfect and prevents overconfident updates
         self.declare_parameter('sigma_bearing_floor', 0.05)                                             # rad -- need to add a floor to set a minimum assumed measurement uncertainty, which makes the likelihood less sharp and reduces weight collapse when measurements are noisy or imperfect and prevents overconfident updates
@@ -155,6 +156,7 @@ class ParticleFiltering(Node):
         self.declare_parameter('jitter_yaw', 0.01)                                                      # rad -- adds a small random perturbation after resampling so duplicated particles don’t remain exactly on top of one another
 
         self.min_update_interval = float(self.get_parameter('min_update_interval').value)
+        self.reject_edge = bool(self.get_parameter('reject_edge').value)
         self.sigma_range_floor = float(self.get_parameter('sigma_range_floor').value)
         self.sigma_bearing_floor = float(self.get_parameter('sigma_bearing_floor').value)
         self.jitter_xy = float(self.get_parameter('jitter_xy').value)
@@ -347,7 +349,7 @@ class ParticleFiltering(Node):
         observation = measure_landmark(
             msg,
             self.camera_info,
-            landmark
+            landmark,
             reject_edge=self.reject_edge
         )
 
@@ -825,16 +827,7 @@ class ParticleFiltering(Node):
             return
 
         self.weights = weights
-
-        if not np.isfinite(weight_sum) or weight_sum <= 0.0:
-            self.get_logger().warning(
-                'Invalid weights; resetting to uniform weights.'
-            )
-            self.weights.fill(1.0 / len(self.weights))
-            return
-
-        self.weights = weights / weight_sum
-
+        
         # Calculate effective sample size.
         ess = self.calculate_effective_sample_size()
         self.n_eff_pub.publish(Float64(data=float(ess)))
