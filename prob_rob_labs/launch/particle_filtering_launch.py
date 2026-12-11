@@ -13,6 +13,17 @@ def generate_launch_description():
         'particle_count': '5000',
         'publish_rate': '2.0',
         'random_seed': '2026',
+        # add parameters that can be changed from the command line
+        'likelihood_model': 'gaussian',
+        'lut_file': 'config/empirical_lut.npz',
+        'landmarks_used': 'all',
+        'reject_edge': 'true',
+        'min_update_interval': '0.2',
+        'sigma_range_floor': '0.2',
+        'sigma_bearing_floor': '0.05',
+        'jitter_xy': '0.03',
+        'jitter_yaw': '0.01',
+        'initialization_delay': '3.0',
     }
 
     arguments = [
@@ -26,6 +37,16 @@ def generate_launch_description():
         'particle_count': int,
         'publish_rate': float,
         'random_seed': int,
+        'likelihood_model': str,
+        'lut_file': str,
+        'landmarks_used': str,
+        'reject_edge': bool,
+        'min_update_interval': float,
+        'sigma_range_floor': float,
+        'sigma_bearing_floor': float,
+        'jitter_xy': float,
+        'jitter_yaw': float,
+        'initialization_delay': float,
     }
 
     parameters = {
