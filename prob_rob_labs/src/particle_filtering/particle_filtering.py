@@ -21,6 +21,9 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from visualization_msgs.msg import Marker, MarkerArray
 from .measurement import measure_landmark, predict_measurement, measurement_residual
 
+from particle_filtering.likelihood import MeasurementLikelihood,update_weights
+from ament_index_python.packages import get_package_share_directory
+
 heartbeat_period = 0.1
 
 class ParticleFiltering(Node):
@@ -224,6 +227,33 @@ class ParticleFiltering(Node):
             10
         )
 
+        self.declare_parameter('likelihood_model', 'gaussian')
+        self.declare_parameter('lut_file', 'config/empirical_lut.npz')
+
+        # Read likelihood parameters.
+        self.likelihood_model = self.get_parameter('likelihood_model').value
+
+        lut_path = self.get_parameter('lut_file').value
+
+        # Resolve relative LUT path.
+        if not os.path.isabs(lut_path):
+            lut_path = os.path.join(
+                get_package_share_directory('prob_rob_labs'),
+                lut_path
+            )
+
+        # Initialize measurement likelihood.
+        self.likelihood = MeasurementLikelihood(
+            model=self.likelihood_model,
+            lut_path=(
+                lut_path
+                if self.likelihood_model == 'empirical'
+                else None
+            )
+        )
+
+        self.get_logger().info(f'Likelihood model: {self.likelihood_model}')
+
         if not all(math.isfinite(value) and value >= 0.0 for value in (
             self.alpha1,
             self.alpha2,
@@ -318,6 +348,7 @@ class ParticleFiltering(Node):
             msg,
             self.camera_info,
             landmark
+            reject_edge=self.reject_edge
         )
 
         if observation is None:
@@ -776,18 +807,24 @@ class ParticleFiltering(Node):
         ])
 
         # Calculate log likelihood for each particle.
-        log_likelihood = -0.5 * np.sum(residual**2 / variances + np.log(2.0 * math.pi * variances), axis=1)
+        log_likelihood = self.likelihood.score(
+            observation,
+            prediction
+        )
 
-        # Update particle weights in log space.
-        log_weights = np.log(np.maximum(self.weights, 1e-300))
+        # Update and normalize particle weights.
+        weights, accepted = update_weights(
+            self.weights,
+            log_likelihood
+        )
 
-        log_weights += log_likelihood
+        if not accepted:
+            self.get_logger().warning(
+                'Measurement update skipped'
+            )
+            return
 
-        # Normalize weights.
-        max_log_weight = np.max(log_weights)
-        weights = np.exp(log_weights - max_log_weight)
-
-        weight_sum = np.sum(weights)
+        self.weights = weights
 
         if not np.isfinite(weight_sum) or weight_sum <= 0.0:
             self.get_logger().warning(
