@@ -14,9 +14,15 @@ else:
 
 class MeasurementLikelihood:
     def __init__(self, model='gaussian', lut_path=None,
-                 outlier_fraction=0.001, outlier_range_scale=10.0):
+                 outlier_fraction=0.001, outlier_range_scale=10.0,
+                 sigma_range_floor=0.0, sigma_bearing_floor=0.0):
         if model not in ('gaussian', 'empirical'):
             raise ValueError('model must be gaussian or empirical')
+        if not (np.isfinite(sigma_range_floor) and sigma_range_floor >= 0 and
+                np.isfinite(sigma_bearing_floor) and sigma_bearing_floor >= 0):
+            raise ValueError('sigma floors must be finite and nonnegative')
+        self.range_floor_var = float(sigma_range_floor) ** 2
+        self.bearing_floor_var = float(sigma_bearing_floor) ** 2
         if not np.isfinite(outlier_fraction) or not 0 <= outlier_fraction < 1:
             raise ValueError('outlier_fraction must be in [0, 1)')
         if not np.isfinite(outlier_range_scale) or outlier_range_scale <= 0:
@@ -86,6 +92,8 @@ class MeasurementLikelihood:
 
     def _gaussian_core(self, z, errors):
         vr, vb = self.gaussian_variances(z[0])
+        vr += self.range_floor_var
+        vb += self.bearing_floor_var
         with np.errstate(over='ignore'):
             return -0.5 * (errors[:, 0]**2 / vr + errors[:, 1]**2 / vb
                            + np.log(vr * vb) + 2*np.log(2*np.pi))

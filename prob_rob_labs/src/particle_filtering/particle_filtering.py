@@ -251,7 +251,9 @@ class ParticleFiltering(Node):
                 lut_path
                 if self.likelihood_model == 'empirical'
                 else None
-            )
+            ),
+            sigma_range_floor=self.sigma_range_floor,
+            sigma_bearing_floor=self.sigma_bearing_floor
         )
 
         self.get_logger().info(f'Likelihood model: {self.likelihood_model}')
