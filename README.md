@@ -3,23 +3,36 @@
 **EEME E6911 – Probabilistic Robotics | Fall 2026**  
 **Lab Group 4:** Ryan Chen, Jinglin Liao, Susan Zhang
 
-## 1. Overview
+## Overview
 
-This project implements Monte Carlo Localization (MCL) for a TurtleBot3 in ROS2 and Gazebo. The robot estimates its global position and orientation without a known initial pose by combining wheel odometry with camera-based observations of five colored landmarks.
+This project implements global robot localization using a custom Monte Carlo Localization (MCL) algorithm in ROS2 and Gazebo. A TurtleBot3 estimates its position and orientation without a known initial pose by combining wheel odometry with camera observations of five colored landmarks at known locations.
 
-- Uniform particle initialization and odometry-based motion prediction.
-- Landmark range and bearing estimation.
-- Gaussian and empirical measurement likelihood models.
-- Weight normalization, systematic resampling, and particle jitter.
-- RViz2 visualization and localization performance evaluation.
+The project includes the complete localization pipeline: simulation, landmark perception, particle initialization, motion prediction, measurement updates, resampling, visualization, and performance evaluation.
 
-## 2. Running the Simulation
+## System Architecture
 
-### Requirements
+```mermaid
+flowchart TD
+    A[Gazebo / TurtleBot3] --> B[Wheel odometry]
+    A --> C[Camera images]
+    C --> D[Colored landmark detection]
+    D --> E[Range and bearing estimation]
+    F[Known landmark map] --> G[Particle filter]
+    B --> G
+    E --> G
+    G --> H[Pose estimate and particle cloud]
+    H --> I[RViz2 visualization]
+    H --> J[Localization evaluator]
+    A -->|Ground-truth pose| J
+```
 
-ROS2, Gazebo, TurtleBot3 simulation packages, RViz2, Python 3, NumPy, and the course-provided ROS2 environment.
+The landmark map provides global reference positions. Ground truth is used to evaluate localization accuracy, not to initialize or correct the particle filter.
 
-### Build the workspace
+## Running the Simulation
+
+### 1. Build the workspace
+
+Use the course-provided ROS2 environment with Gazebo, TurtleBot3, RViz2, and Python dependencies installed.
 
 ```bash
 mkdir -p ~/ros2_ws/src
@@ -30,48 +43,47 @@ colcon build --symlink-install
 source install/setup.bash
 ```
 
-If the repository already exists in the workspace, switch to `FinalProject` instead of cloning a second copy. Source the workspace in every new terminal:
+If the repository is already cloned, switch to the `FinalProject` branch and rebuild instead. Source the workspace in each new terminal:
 
 ```bash
 source ~/ros2_ws/install/setup.bash
 ```
 
-### Terminal 1: Start Gazebo and landmark detection
+### 2. Start Gazebo and landmark detection
+
+Terminal 1:
 
 ```bash
 ros2 launch prob_rob_labs turtlebot3_among_landmarks_launch.py
 ```
 
-### Terminal 2: Start the particle filter
+This launches the simulation environment and the landmark vision pipeline.
 
-**Gaussian model:**
+### 3. Start the particle filter
 
-```bash
-ros2 launch prob_rob_labs particle_filtering_launch.py \
-    likelihood_model:=gaussian \
-    particle_count:=5000 \
-    use_sim_time:=true
-```
-
-**Empirical model (alternative):**
+Terminal 2:
 
 ```bash
-ros2 launch prob_rob_labs particle_filtering_launch.py \
-    likelihood_model:=empirical \
-    lut_file:=config/empirical_lut.npz \
-    particle_count:=5000 \
-    use_sim_time:=true
+ros2 launch prob_rob_labs particle_filtering_launch.py
 ```
 
-Run only one particle filter at a time.
+The launch file already contains the default configuration, including 50,000 particles, simulation time, and the empirical measurement model.
 
-### Terminal 3: Visualize in RViz2
+To use the Gaussian model instead, change only the likelihood model:
+
+```bash
+ros2 launch prob_rob_labs particle_filtering_launch.py likelihood_model:=gaussian
+```
+
+### 4. Visualize localization
+
+Terminal 3:
 
 ```bash
 rviz2 --ros-args -p use_sim_time:=true
 ```
 
-Set **Fixed Frame** to `map` and add these displays:
+Set the RViz2 fixed frame to `map` and add these displays:
 
 | Display | Topic |
 | --- | --- |
@@ -79,195 +91,141 @@ Set **Fixed Frame** to `map` and add these displays:
 | MarkerArray | `/particle_filter/landmarks` |
 | PoseWithCovariance | `/particle_filter/pose` |
 
-### Terminal 4: Control the robot
+### 5. Move the robot
+
+Terminal 4:
 
 ```bash
 ros2 run turtlebot3_teleop teleop_keyboard
 ```
 
-Move and rotate the robot in the simulation to observe different landmarks and monitor particle convergence.
+Move and rotate the robot to observe landmarks and monitor the evolution of the particle cloud and estimated pose.
 
-### Terminal 5: Record localization performance (optional)
+### 6. Evaluate localization
 
-```bash
-ros2 launch prob_rob_labs localization_evaluator_launch.py \
-    estimate_topic:=/particle_filter/pose \
-    output_csv:=localization_error.csv
-```
-
-Plot localization errors:
+Terminal 5:
 
 ```bash
-ros2 run rqt_plot rqt_plot \
-    /localization_error/position/data \
-    /localization_error/orientation/data
+ros2 launch prob_rob_labs localization_evaluator_launch.py
 ```
 
-### Other configurations
+The evaluator compares the estimated pose against simulation ground truth and saves results to `localization_error.csv` by default.
 
-Use fewer particles and selected landmarks:
+To plot localization errors in real time:
 
 ```bash
-ros2 launch prob_rob_labs particle_filtering_launch.py \
-    particle_count:=1000 \
-    landmarks_used:=cyan,red \
-    likelihood_model:=gaussian
+ros2 run rqt_plot rqt_plot /localization_error/position/data /localization_error/orientation/data
 ```
 
-Visualize initialization without running the filter updates:
+## Localization Algorithm
 
-```bash
-ros2 launch prob_rob_labs particle_filtering_launch.py \
-    initialization_only:=true \
-    use_sim_time:=false
+### 1. Landmark perception and map
+
+The vision pipeline detects colored landmarks in camera images. Landmark identities associate observations with known positions in the map. The detected bounding boxes and camera intrinsics are used to estimate range and bearing, providing absolute positional information to complement relative wheel odometry.
+
+### 2. Particle initialization
+
+Each particle represents a possible robot pose `(x, y, theta)`. Particles are sampled uniformly across the configured map boundaries, excluding landmark collision regions. All particles start with equal weights.
+
+```math
+x_i\sim U(x_{\min},x_{\max}),\quad y_i\sim U(y_{\min},y_{\max}),\quad \theta_i\sim U(-\pi,\pi),\quad w_i=1/N
 ```
 
-## 3. Particle Filter Algorithm
+### 3. Motion prediction
 
-### 3.1 Initialization
+The odometry-based motion model decomposes robot motion into an initial rotation, translation, and final rotation. Gaussian noise models motion uncertainty, and map constraints prevent invalid particle motion through landmarks.
 
-Each particle represents a possible robot pose. Positions and headings are sampled uniformly within the configured map boundaries, excluding landmark collision regions.
+```math
+x_i^{\prime}=x_i+\hat{\delta}_{\mathrm{trans}}\cos(\theta_i+\hat{\delta}_{\mathrm{rot1}}),\quad
+
+y_i^{\prime}=y_i+\hat{\delta}_{\mathrm{trans}}\sin(\theta_i+\hat{\delta}_{\mathrm{rot1}}),\quad
+
+\theta_i^{\prime}=\mathrm{wrap}(\theta_i+\hat{\delta}_{\mathrm{rot1}}+\hat{\delta}_{\mathrm{rot2}})
+```
+
+### 4. Measurement update
+
+For a known landmark at `(x_L, y_L)`, the expected range and bearing are calculated using each particle's predicted camera pose `(x_c, y_c, theta_c)`.
+
+```math
+\hat{r}_i=\sqrt{(x_L-x_{c,i})^2+(y_L-y_{c,i})^2},\quad
+
+\hat{\phi}_i=\mathrm{wrap}(\mathrm{atan2}(y_L-y_{c,i},x_L-x_{c,i})-\theta_{c,i})
+```
+
+The observed measurements are compared with these predictions. Particles that better explain the observations receive higher likelihoods. Two measurement models are available:
+
+- **Gaussian:** models range and bearing residuals using distance-dependent normal distributions.
+- **Empirical:** evaluates residuals using probability density lookup tables generated from calibration data, with a Gaussian fallback outside the calibrated predicted-range interval.
 
 ```math
 \begin{aligned}
-x_i &\sim U(x_{\min},x_{\max}),\\
-y_i &\sim U(y_{\min},y_{\max}),\\
-\theta_i &\sim U(-\pi,\pi),\\
-w_i &= \frac{1}{N}.
+L_{G,i} &= \frac{1}{2\pi\sigma_r\sigma_\phi}\exp\left[-\frac12\left(\frac{e_{r,i}^2}{\sigma_r^2}+\frac{e_{\phi,i}^2}{\sigma_\phi^2}\right)\right]\\
+L_{E,i} &= p_r(e_{r,i}\mid\hat r_i)\,p_\phi(e_{\phi,i}\mid\hat r_i)
 \end{aligned}
 ```
 
-### 3.2 Motion model
-
-Odometry motion is decomposed into an initial rotation, translation, and final rotation. Gaussian noise is added to the motion components before propagating each particle.
-
-```math
-\begin{aligned}
-x_i' &= x_i+\hat\delta_{\mathrm{trans}}\cos(\theta_i+\hat\delta_{\mathrm{rot1}}),\\
-y_i' &= y_i+\hat\delta_{\mathrm{trans}}\sin(\theta_i+\hat\delta_{\mathrm{rot1}}),\\
-\theta_i' &= \operatorname{wrap}(\theta_i+\hat\delta_{\mathrm{rot1}}+\hat\delta_{\mathrm{rot2}}).
-\end{aligned}
-```
-
-### 3.3 Landmark measurement model
-
-Range and bearing are estimated from landmark image features and camera intrinsics. For a landmark at `(x_L, y_L)` and a particle's predicted camera pose `(x_c, y_c, theta_c)`, the predicted measurements are:
-
-```math
-\begin{aligned}
-\hat r_i &= \sqrt{(x_L-x_{c,i})^2+(y_L-y_{c,i})^2},\\
-\hat\phi_i &= \operatorname{wrap}\big(\operatorname{atan2}(y_L-y_{c,i},x_L-x_{c,i})-\theta_{c,i}\big).
-\end{aligned}
-```
-
-The residuals compare the observed and predicted measurements:
-
-```math
-\begin{aligned}
-e_{r,i} &= r-\hat r_i,\\
-e_{\phi,i} &= \operatorname{wrap}(\phi-\hat\phi_i).
-\end{aligned}
-```
-
-### 3.4 Gaussian likelihood
-
-The Gaussian model approximates the range and bearing errors as independent normal distributions. Measurement noise depends on distance, with variance floors to limit overconfidence.
-
-```math
-L_i=\frac{1}{2\pi\sigma_r\sigma_\phi}\exp\left[-\frac12\left(\frac{e_{r,i}^2}{\sigma_r^2}+\frac{e_{\phi,i}^2}{\sigma_\phi^2}\right)\right]
-```
-
-The following histograms show the collected measurement error distributions across distance bins.
-
-| Range errors | Bearing errors |
-| --- | --- |
-| ![Range error histograms](data/calibration/results_all/range_error_histograms.png) | ![Bearing error histograms](data/calibration/results_all/bearing_error_histograms.png) |
-
-### 3.5 Empirical likelihood
-
-The empirical model uses probability density lookup tables generated from calibration measurements. The tables are conditioned on predicted landmark range rather than assuming a Gaussian distribution for the residuals.
-
-```math
-L_i=p_r(e_{r,i}\mid\hat r_i)\,p_\phi(e_{\phi,i}\mid\hat r_i)
-```
-
-The lookup tables are stored in `empirical_lut.npz` and cover calibrated distance bins from 1 to 9 meters. The Gaussian model is used outside the calibrated range. An outlier mixture reduces sensitivity to inconsistent observations.
-
-| Empirical range likelihood | Empirical bearing likelihood |
-| --- | --- |
-| ![Range likelihood heatmap](data/calibration/empirical_lut_diagnostics/range_lut_heatmap.png) | ![Bearing likelihood heatmap](data/calibration/empirical_lut_diagnostics/bearing_lut_heatmap.png) |
-
-### 3.6 Weight update and resampling
-
-Particle weights are updated using the observation likelihood and normalized. The implementation uses log-space calculations for numerical stability.
+Both models include an outlier component. Particle weights are updated and normalized in log space for numerical stability.
 
 ```math
 w_i'=\frac{w_i\,p(z_t\mid x_i)}{\sum_{j=1}^{N}w_j\,p(z_t\mid x_j)}
 ```
 
-Effective sample size (ESS) measures weight degeneracy:
+### 5. Resampling and pose estimation
+
+Effective sample size (ESS) measures particle weight degeneracy.
 
 ```math
-N_{\mathrm{eff}}=\frac{1}{\sum_{i=1}^{N}w_i^2}
+N_{eff}=\frac{1}{\sum_{i=1}^{N}w_i^2}
 ```
 
-When ESS falls below half the particle count, systematic resampling is performed. Weights are reset to `1/N`, and small random perturbations maintain particle diversity.
+When ESS falls below half the particle count, systematic resampling is performed. Weights are reset uniformly, and small random perturbations maintain particle diversity.
 
-### 3.7 Pose estimation
-
-Position is estimated using the weighted mean and heading using the weighted circular mean.
+The robot position is estimated using the weighted mean, while orientation is estimated using the weighted circular mean.
 
 ```math
-\begin{aligned}
-\hat x &= \sum_{i=1}^{N} w_ix_i,\\
-\hat y &= \sum_{i=1}^{N} w_iy_i,\\
-\hat\theta &= \operatorname{atan2}\left(\sum_{i=1}^{N}w_i\sin\theta_i,\sum_{i=1}^{N}w_i\cos\theta_i\right).
-\end{aligned}
+\hat{x}=\sum_{i=1}^{N}w_i x_i,\quad
+
+\hat{y}=\sum_{i=1}^{N}w_i y_i,\quad
+
+\hat{\theta}=\mathrm{atan2}\left(\sum_{i=1}^{N}w_i\sin\theta_i,\sum_{i=1}^{N}w_i\cos\theta_i\right)
 ```
 
-## 4. Configuration
+## Calibration and Performance Evaluation
 
-| Parameter | Default | Description |
-| --- | --- | --- |
-| `particle_count` | `5000` | Number of particles |
-| `likelihood_model` | `gaussian` | Gaussian or empirical likelihood |
-| `lut_file` | `config/empirical_lut.npz` | Empirical lookup table |
-| `landmarks_used` | `all` | Landmark colors to use |
-| `random_seed` | `2026` | Random seed |
-| `publish_rate` | `2.0` | Visualization rate (Hz) |
-| `min_update_interval` | `0.2` | Minimum measurement update interval (s) |
-| `sigma_range_floor` | `0.2` | Gaussian range standard deviation floor (m) |
-| `sigma_bearing_floor` | `0.05` | Gaussian bearing standard deviation floor (rad) |
-| `jitter_xy` | `0.03` | Position jitter (m) |
-| `jitter_yaw` | `0.01` | Heading jitter (rad) |
+Measurement calibration data characterize camera-based range and bearing errors at different distances. The empirical likelihood tables are built from these distributions.
 
-## 5. Performance Evaluation
-
-Ground-truth poses from Gazebo are used for evaluation rather than particle filter updates.
-
-```math
-\begin{aligned}
-e_{\mathrm{pos}} &= \sqrt{(\hat x-x_{\mathrm{true}})^2+(\hat y-y_{\mathrm{true}})^2},\\
-e_\theta &= \left|\operatorname{wrap}(\hat\theta-\theta_{\mathrm{true}})\right|.
-\end{aligned}
-```
-
-The evaluator records localization errors, effective sample size, and measurement update time. Experiments compare Gaussian and empirical likelihood models, particle counts, and landmark availability.
-
-## 6. Key Source Files
-
-| File | Purpose |
+| Range error distributions | Bearing error distributions |
 | --- | --- |
-| [`particle_filtering.py`](prob_rob_labs/src/particle_filtering/particle_filtering.py) | Particle filter implementation |
-| [`measurement.py`](prob_rob_labs/src/particle_filtering/measurement.py) | Landmark measurements and residuals |
-| [`likelihood.py`](prob_rob_labs/src/particle_filtering/likelihood.py) | Gaussian and empirical likelihoods |
-| [`particle_filtering_launch.py`](prob_rob_labs/launch/particle_filtering_launch.py) | Simulation filter configuration |
-| [`localization_evaluator.py`](prob_rob_labs/src/localization_evaluator/localization_evaluator.py) | Localization performance evaluation |
-| [`data/calibration/`](data/calibration/) | Calibration measurements, analysis, and LUT diagnostics |
+| ![Range errors](data/calibration/results_all/range_error_histograms.png) | ![Bearing errors](data/calibration/results_all/bearing_error_histograms.png) |
 
-## 7. References
+| Empirical range likelihood | Empirical bearing likelihood |
+| --- | --- |
+| ![Range likelihood](data/calibration/empirical_lut_diagnostics/range_lut_heatmap.png) | ![Bearing likelihood](data/calibration/empirical_lut_diagnostics/bearing_lut_heatmap.png) |
+
+Localization performance is evaluated against Gazebo ground truth using position and heading errors:
+
+```math
+e_{\mathrm{pos}}=\sqrt{(\hat{x}-x_{\mathrm{true}})^2+(\hat{y}-y_{\mathrm{true}})^2},\quad
+
+e_\theta=\left|\mathrm{wrap}(\hat{\theta}-\theta_{\mathrm{true}})\right|
+```
+
+The evaluation framework supports comparisons of particle count, landmark availability, and measurement model, using localization accuracy, convergence behavior, ESS, and measurement update time. Configuration is provided in the launch files; no manual parameter changes are required for the default simulation.
+
+## Key Files
+
+| File or directory | Description |
+| --- | --- |
+| [`prob_rob_labs/launch/`](prob_rob_labs/launch/) | Simulation, vision, localization, and evaluation launch files |
+| [`prob_rob_labs/config/`](prob_rob_labs/config/) | Landmark map and measurement model configuration |
+| [`particle_filtering/`](prob_rob_labs/src/particle_filtering/) | Particle initialization, prediction, measurement update, resampling, and pose estimation |
+| [`localization_evaluator/`](prob_rob_labs/src/localization_evaluator/) | Ground-truth comparison and performance logging |
+| [`data/calibration/`](data/calibration/) | Measurement calibration data and diagnostic plots |
+
+## References
 
 - Thrun, Burgard, and Fox. *Probabilistic Robotics*. MIT Press, 2005.
-- EEME E6911 course materials.
+- EEME E6911 Probabilistic Robotics course materials.
 - [ROS2 Documentation](https://docs.ros.org/)
 - [TurtleBot3 Documentation](https://emanual.robotis.com/docs/en/platform/turtlebot3/overview/)
