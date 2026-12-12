@@ -5,7 +5,9 @@ Usage:  python3 summarize.py ~/results
 Reads   results/test*/<bag>_<model>_N<N>_L<landmarks>_s<seed>.csv
 Writes  results/summary_runs.csv     one row per run
         results/summary_table.csv    one row per setting (median and range)
-        results/plots/*.png           error vs time, trajectory maps, N trade-off
+        results/plots/*.png           error vs time, trajectory maps, N trade-off,
+                                      testG success vs N (+ fit), testB model comparison
+        GRID_EXCLUDE="P4" python3 summarize.py ~/results   leaves start points out of the testG fit
 """
 import csv
 import glob
@@ -215,23 +217,27 @@ def main(root):
         fig.savefig(os.path.join(plot_dir, f'{test}_{bag}_trajectory.png'), dpi=150)
         plt.close(fig)
 
-    # Particle-count trade-off: test 2 (bag A) and the quick test (testQ, one line per bag piece, 1f only)
-    by_n = defaultdict(list)
+    # Particle-count trade-off, one figure per test: bag A of test1/test2, and testQ / testG / testB
+    # (one line per bag piece or start point, emp-1f only)
+    by_test = defaultdict(lambda: defaultdict(list))
     for r in runs:
         if r['bag'] == 'A' and r['model'].startswith('emp') and r['L'] == 'all' and r['test'] in ('test1', 'test2'):
-            by_n[('A', r['N'])].append(r)
-        if r['test'] in ('testQ', 'testG') and r['model'] == 'emp-1f':
-            by_n[(r['bag'], r['N'])].append(r)
-    bags_n = sorted({b for b, _ in by_n})
-    if len({n for _, n in by_n}) > 1:
+            by_test['test12'][('A', r['N'])].append(r)
+        if r['test'] in ('testQ', 'testG', 'testB') and r['model'] == 'emp-1f':
+            by_test[r['test']][(r['bag'], r['N'])].append(r)
+    for test, by_n in sorted(by_test.items()):
+        if len({n for _, n in by_n}) < 2:
+            continue
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
-        for i, b in enumerate(bags_n):
+        for i, b in enumerate(sorted({b for b, _ in by_n})):
             ns = sorted(n for bb, n in by_n if bb == b)
             succ = [np.mean([r['success'] for r in by_n[(b, n)]]) for n in ns]
-            conv = [np.median([r['conv_from_start'] if r['conv_from_start'] is not None else np.nan
-                               for r in by_n[(b, n)]]) for n in ns]
-            ax1.plot(ns, succ, 'o-', color=f'C{i}', label=f'bag {b}')
-            ax2.plot(ns, conv, 'o-', color=f'C{i}', label=f'bag {b}')
+            conv = []   # median over the runs that converged
+            for n in ns:
+                v = [r['conv_time'] for r in by_n[(b, n)] if r['conv_time'] is not None]
+                conv.append(np.median(v) if v else np.nan)
+            ax1.plot(ns, succ, 'o-', color=f'C{i}', label=b)
+            ax2.plot(ns, conv, 'o-', color=f'C{i}', label=b)
         ns_all = sorted({n for _, n in by_n})
         ms = [np.median([r['update_ms_mean'] for k, g in by_n.items() if k[1] == n for r in g
                          if r['update_ms_mean'] is not None] or [np.nan]) for n in ns_all]
@@ -241,19 +247,69 @@ def main(root):
         ax1.set_ylabel('success rate')
         ax1.set_ylim(-0.05, 1.05)
         ax1.legend(fontsize=8)
-        ax2.set_ylabel('convergence time from start (s, median)')
+        ax1.set_title(test)
+        ax2.set_ylabel('convergence time after motion start\n(s, median of converged runs)')
         ax3 = ax1.twinx()
         ax3.plot(ns_all, ms, 's--', color='gray', label='update time')
         ax3.set_ylabel('mean update time (ms, gray)')
         fig.tight_layout()
-        fig.savefig(os.path.join(plot_dir, 'particle_count.png'), dpi=150)
+        fig.savefig(os.path.join(plot_dir, f'particle_count_{test}.png'), dpi=150)
+        plt.close(fig)
+
+    # Measurement model comparison (testB): every model at the largest N that has more than one model,
+    # one panel per bag piece, one line per seed, plus a paired table (same bag + seed).
+    modb = [r for r in runs if r['test'] == 'testB']
+    models_at = defaultdict(set)
+    for r in modb:
+        models_at[r['N']].add(r['model'])
+    n_multi = [n for n, ms in models_at.items() if len(ms) > 1]
+    if n_multi:
+        n_cmp = max(n_multi)
+        models = sorted(models_at[n_cmp])
+        mod = [r for r in modb if r['N'] == n_cmp]
+        pieces = sorted({r['bag'] for r in mod})
+        fig, axes = plt.subplots(1, len(pieces), figsize=(5 * len(pieces), 4), sharey=True, squeeze=False)
+        fmt = lambda v, f='{:.2f}': '-' if v is None or (isinstance(v, float) and np.isnan(v)) else f.format(v)
+        def med_after(r):   # median position error from 30 s after motion start to the end
+            if r is None:
+                return None
+            sel = r['data']['t'] >= r['t_move'] + 30.0
+            return float(np.median(r['data']['pos_err'][sel])) if sel.any() else None
+        print(f'\nModel comparison (testB, N={n_cmp}), paired by bag and seed '
+              f'(conv = s after motion start, rmse = after convergence, med30 = median error from 30 s after motion start):')
+        cols = [f'{m} {k}' for m in models for k in ('conv', 'rmse', 'med30')]
+        print('| bag | seed | ' + ' | '.join(cols) + ' |')
+        print('|---|---|' + '---|' * len(cols))
+        for ax, b in zip(axes[0], pieces):
+            for i, model in enumerate(models):
+                sub = sorted((r for r in mod if r['bag'] == b and r['model'] == model), key=lambda r: r['seed'])
+                for j, r in enumerate(sub):
+                    ax.plot(r['data']['t'], r['data']['pos_err'], color=f'C{i}', lw=1, alpha=0.7,
+                            label=model if j == 0 else None)
+            ax.axhline(POS_TOL, ls='--', color='grey', lw=0.8)
+            ax.set_yscale('log')
+            ax.set_title(f'bag {b}, N={n_cmp}')
+            ax.set_xlabel('time since piece start (s)')
+            for seed in sorted({r['seed'] for r in mod if r['bag'] == b}):
+                pair = {r['model']: r for r in mod if r['bag'] == b and r['seed'] == seed}
+                cells = []
+                for m in models:
+                    r = pair.get(m)
+                    cells += [fmt(r and r['conv_time'], '{:.1f}'), fmt(r and r['rmse_pos']), fmt(med_after(r))]
+                print(f'| {b} | {seed} | ' + ' | '.join(cells) + ' |')
+        axes[0][0].set_ylabel('position error (m)')
+        axes[0][0].legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(os.path.join(plot_dir, 'testB_model_compare.png'), dpi=150)
         plt.close(fig)
 
     # Static grid (testG): all start points pooled, one colour per model (e.g. emp-1f vs emp-1f-inj),
     # with the fit  success = 1 - exp(-N / N0)  ("is there at least one particle near the truth").
+    # GRID_EXCLUDE="P4" python3 summarize.py ...  leaves start points out of this fit
+    GRID_EXCLUDE = os.environ.get('GRID_EXCLUDE', '').split()
     grid = defaultdict(list)
     for r in runs:
-        if r['test'] == 'testG':
+        if r['test'] == 'testG' and r['bag'] not in GRID_EXCLUDE:
             grid[(r['model'], int(r['N']))].append(bool(r['success']))
     if grid:
         fig, ax = plt.subplots(figsize=(6.5, 4))
@@ -277,7 +333,7 @@ def main(root):
             print(f'testG {m}: fitted N0 = {n0:,.0f}   ->  90% success needs N ~ {2.3 * n0:,.0f}')
         ax.set_xscale('log')
         ax.set_xlabel('particle count N')
-        ax.set_ylabel('success rate (all start points)')
+        ax.set_ylabel('success rate (start points pooled' + (f', without {" ".join(GRID_EXCLUDE)})' if GRID_EXCLUDE else ')'))
         ax.set_ylim(-0.05, 1.05)
         ax.legend(fontsize=8)
         fig.tight_layout()
