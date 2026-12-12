@@ -213,6 +213,190 @@ e_\theta=\left|\mathrm{wrap}(\hat{\theta}-\theta_{\mathrm{true}})\right|
 
 The evaluation framework supports comparisons of particle count, landmark availability, and measurement model, using localization accuracy, convergence behavior, ESS, and measurement update time. Configuration is provided in the launch files; no manual parameter changes are required for the default simulation.
 
+
+## Experimental Evaluation
+
+A total of 135 experiments were conducted to evaluate the
+localization accuracy, convergence, robustness, and computational
+cost of the particle filter.
+
+### 1. Static Global Localization
+
+#### Objective and Setup
+
+This experiment evaluates the ability of the particle filter
+to recover an unknown initial pose without robot motion.
+
+- Five initial robot poses (P1–P5).
+- Six particle counts from 5,000 to 100,000.
+- Three random seeds (1, 42, 2026).
+- Empirical measurement likelihood model.
+- Approximately 15 seconds per run.
+
+A total of 90 runs were recorded. For each initial pose,
+particles are initialized globally, and localization is
+performed using visual landmark observations while the robot
+remains stationary.
+
+#### Results
+
+| Particle Count | Successful Runs | Success Rate | Median Update Time |
+| ---: | ---: | ---: | ---: |
+| 5,000 | 0/15 | 0.0% | 1.17 ms |
+| 10,000 | 1/15 | 6.7% | 1.93 ms |
+| 20,000 | 2/15 | 13.3% | 4.07 ms |
+| 30,000 | 4/15 | 26.7% | 6.15 ms |
+| 50,000 | 5/15 | 33.3% | 11.42 ms |
+| 100,000 | 7/15 | 46.7% | 24.33 ms |
+
+![Static localization particle count analysis](experiments/results/plots/testG_success_vs_N.png)
+
+*The figure shows an earlier subset of the static experiments.
+The table above summarizes all 90 recorded runs.*
+
+Increasing the particle count improves the probability of
+successful global localization but also increases computational
+cost. Localization performance depends strongly on the initial
+robot pose and the geometry of visible landmarks.
+
+For example, no successful localization was observed at P4
+across the tested particle counts, demonstrating the limitations
+of static localization under unfavorable observation geometry.
+
+### 2. Dynamic Localization
+
+#### Objective and Setup
+
+This experiment evaluates localization performance while the
+robot moves through the environment.
+
+Three robot trajectories (A, B, and C) were recorded as ROS2
+bags. Each experiment replays the same sensor data from 30 to
+180 seconds, allowing different particle filter configurations
+to be compared under identical observations.
+
+| Route A | Route B | Route C |
+| --- | --- | --- |
+| ![Route A](experiments/bags/bag_A_route.png) | ![Route B](experiments/bags/bag_B_route.png) | ![Route C](experiments/bags/bag_C_route.png) |
+
+The route colors indicate the number of visible landmarks
+along each trajectory.
+
+Three measurement likelihood configurations are evaluated:
+
+- **Gaussian:** Lab 5 covariance without a noise floor.
+- **Gaussian + Floor:** Lab 5 covariance with minimum
+  standard deviations of 0.2 m and 0.05 rad.
+- **Empirical LUT:** Data-driven range and bearing likelihoods,
+  with Gaussian fallback outside the calibrated range.
+
+Five combinations of measurement model and particle count
+are tested on each route using three random seeds,
+resulting in 45 runs.
+
+#### Measurement Model Comparison
+
+All three models are compared using 50,000 particles.
+
+| Measurement Model | Successful Runs | Success Rate | Position RMSE | Update Time |
+| --- | ---: | ---: | ---: | ---: |
+| Gaussian | 4/9 | 44.4% | 0.160 m | 9.09 ms |
+| Gaussian + Floor | 8/9 | 88.9% | 0.155 m | 5.73 ms |
+| Empirical LUT | 6/9 | 66.7% | 0.110 m | 10.39 ms |
+
+The Gaussian model with noise floors achieves the highest
+localization success rate. The empirical model achieves
+the lowest median post-convergence position RMSE among
+runs that reached convergence.
+
+These results demonstrate the trade-off between measurement
+precision and robustness. The empirical model provides
+higher positioning accuracy after convergence, while the
+Gaussian model with noise floors is more reliable in
+achieving and maintaining localization in these experiments.
+
+#### Particle Count Comparison
+
+The empirical model is further evaluated using three
+different particle counts.
+
+| Particle Count | Successful Runs | Success Rate | Convergence Time | Update Time |
+| ---: | ---: | ---: | ---: | ---: |
+| 5,000 | 2/9 | 22.2% | 44.30 s | 1.34 ms |
+| 20,000 | 4/9 | 44.4% | 39.69 s | 4.40 ms |
+| 50,000 | 6/9 | 66.7% | 34.59 s | 10.39 ms |
+
+A larger particle population improves localization success
+and reduces median convergence time, at the cost of
+increased measurement update time.
+
+### 3. Evaluation Criteria
+
+Convergence is detected when both conditions are maintained
+for at least two consecutive seconds:
+
+- Position error below 0.3 m.
+- Absolute orientation error below 10 degrees.
+
+A run is considered successful if convergence occurs within
+60 seconds of motion start and the subsequent errors never
+exceed 1.0 m or 20 degrees.
+
+For stationary experiments, convergence time is measured
+from the beginning of the run.
+
+RMSE and convergence time are summarized over runs that
+reached convergence, while update time is summarized over
+all runs. Reported numerical metrics are medians across runs.
+
+### 4. Reproducing the Experiments
+
+Build and source the ROS2 workspace before running the
+experiment scripts. Close any existing Gazebo and ROS2 nodes.
+
+From the repository root:
+
+```bash
+cd experiments/static_kit
+```
+
+Run the static localization experiment:
+
+```bash
+./static_grid.sh
+```
+
+The default script runs one seed and five particle counts.
+Additional seeds and the 100,000-particle configuration
+can be selected through environment variables.
+
+Run the dynamic bag playback experiments:
+
+```bash
+./bag_runs.sh
+```
+
+Generate evaluation tables and plots:
+
+```bash
+python3 summarize.py ../results
+```
+
+### 5. Conclusion
+
+The experiments demonstrate that combining robot motion
+with visual landmark observations improves the ability to
+recover an unknown initial pose.
+
+Increasing particle count generally improves localization
+robustness, but introduces additional computational cost.
+Measurement model selection also affects the balance between
+convergence reliability and post-convergence accuracy.
+
+All experiment scripts, recorded ROS2 bags, raw CSV data,
+and evaluation figures are available in the
+[experiments directory](./experiments).
+
 ## Key Files
 
 | File or directory | Description |
